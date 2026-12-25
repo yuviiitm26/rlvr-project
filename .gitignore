@@ -1,0 +1,33 @@
+# Secrets and credentials
+tools/secrets.txt
+.env
+.env.*
+!.env.example
+kaggle.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Model checkpoints & caches
+*.safetensors
+*.bin
+*.pt
+grpo_checkpoint_*/
+grpo_saved_lora/
+huggingface_tokenizers_cache/
+unsloth_compiled_cache/
+
+# Local run logs
+kaggle_logs*/
+historical_logs/
+training_logs.txt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

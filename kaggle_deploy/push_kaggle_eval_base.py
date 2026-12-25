@@ -1,3 +1,4 @@
+import os
 import requests
 import json
 
@@ -5,10 +6,22 @@ with open("kaggle_deploy/rlvr_eval.ipynb", "r", encoding="utf-8") as f:
     code_text = f.read()
 
 url = "https://www.kaggle.com/api/v1/kernels/push"
-headers = {
-    "Authorization": "Bearer KGAT_cd9b331a7678ff3c1044b29e5c307187",
-    "Content-Type": "application/json"
-}
+def _kaggle_auth():
+    kaggle_json = os.path.expanduser("~/.kaggle/kaggle.json")
+    if os.path.exists(kaggle_json):
+        with open(kaggle_json, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        return (cfg["username"], cfg["key"]), {}
+    token = os.environ.get("KAGGLE_API_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "Missing Kaggle credentials. Configure ~/.kaggle/kaggle.json "
+            "or set the KAGGLE_API_TOKEN environment variable."
+        )
+    return None, {"Authorization": f"Bearer {token}"}
+
+_auth, _auth_headers = _kaggle_auth()
+headers = {"Content-Type": "application/json", **_auth_headers}
 
 payload = {
     "slug": "yuvrajgosainiitm/rlvr-project-eval-base",
@@ -26,6 +39,6 @@ payload = {
     "modelDataSources": []
 }
 
-response = requests.post(url, headers=headers, json=payload)
+response = requests.post(url, auth=_auth, headers=headers, json=payload)
 print(response.status_code)
 print(response.text)
