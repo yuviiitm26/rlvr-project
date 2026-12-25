@@ -24,7 +24,7 @@ flowchart LR
 
 ## Key Features (`iterations` branch)
 
-* **Custom Multi-Turn GRPO Trainer ([`src/grpo_trainer.py`](src/grpo_trainer.py), [`src/train_rlvr.py`](src/train_rlvr.py))**: Implements PPO clipped surrogate loss, adaptive KL penalty against the reference policy (preventing catastrophic forgetting), DAPO zero-variance batch skipping, `-100` loss masking over environment/prompt tokens, and inverse-frequency advantage scaling (μ-GRPO).
+* **Custom Multi-Turn GRPO Trainer ([`src/grpo_trainer.py`](src/grpo_trainer.py), [`src/train_rlvr.py`](src/train_rlvr.py))**: Implements PPO clipped surrogate loss, KL penalty against the reference policy (`beta_kl=0.04` fixed in the custom multi-turn loop, with an adaptive KL controller available in `GRPOTrainer.train_step()`), DAPO zero-variance batch skipping, `-100` loss masking over environment/prompt tokens, and inverse-frequency advantage scaling (μ-GRPO).
 * **8-Tier Verifiable Reward Scorecard ([`src/rewards.py`](src/rewards.py))**:
   1. **Format Compliance (+0.2)** — `<think>...</think>` reasoning followed by fenced ` ```python ` code blocks.
   2. **Syntax & Compilation (+0.3)** — Independent credit for valid Python AST / runtime execution past syntax checks.
@@ -57,12 +57,12 @@ Evaluated `Qwen2.5-1.5B-Instruct` on 20 held-out MBPP problems (greedy decoding,
 * **Takeaway:** Zero degradation (no reward hacking or catastrophic forgetting) under KL-anchored GRPO, alongside emergent `<think>` formatting and multi-turn traceback repair during training.
 
 ### Phase 7 — Full Pipeline Run (`iterations` branch, T4 GPU)
-Trained with the 8-tier reward scorecard, 3-phase curriculum scheduler, and LR warmup + cosine decay. Run reached **Step 225 / 748** before cancellation (checkpoints saved every 50 steps):
+Trained with the 8-tier reward scorecard, 3-phase curriculum scheduler, and LR warmup + cosine decay. Run completed **224 / 748** GRPO steps (step 225 interrupted mid-rollout; checkpoints saved every 50 steps):
 
 | Phase | Steps Completed | Steps With ≥1 Solved Rollout | Mean Rollout Reward |
 | :--- | :--- | :--- | :--- |
 | **Phase 1 (Easy)** | 150 | 6 / 150 (4.0%) | 0.081 |
-| **Phase 2 (Easy + Medium)** | 75 | 4 / 75 (5.3%) | 0.035 |
+| **Phase 2 (Easy + Medium)** | 74 | 4 / 74 (5.4%) | 0.037 |
 
 * **Training Stability:** Mean KL divergence stayed tightly bounded at **0.0020** (max **0.0103**), mean clipped surrogate loss **-0.0003**, and LR smoothly warmed up from `3.14e-6` → `5.00e-5` before cosine decay.
 * **MBPP Prompt Signature Fix (Implemented after Phase 7):** During Phase 7, `data_loader.py` passed only `row["prompt"]` without the target function name/signature from `test_list`, causing valid solutions to fail assertions on name mismatches. `data_loader.py` now extracts the exact leak-free `def ...:` signature via `ast` and appends it to every prompt.
@@ -74,17 +74,21 @@ Trained with the 8-tier reward scorecard, 3-phase curriculum scheduler, and LR w
 ## Repository Structure
 
 ```text
-rlvr-framework/
+rlvr-project/
 ├── src/
 │   ├── train_rlvr.py        # Multi-turn GRPO training loop & checkpointing
 │   ├── grpo_trainer.py      # Optimizer, GradScaler, LR scheduler & KL controller
-│   ├── eval_rlvr.py         # Held-out MBPP evaluation script
+│   ├── eval_rlvr.py         # Held-out MBPP evaluation script (Pass@1, Pass@K, JSON)
+│   ├── evaluate_rlvr.py     # Legacy evaluation helper
 │   ├── mdp.py               # Multi-turn MDP orchestrator & trajectory builder
 │   ├── sandbox_grader.py    # POSIX sandbox + sys.settrace coverage instrumentation
 │   ├── rewards.py           # 8-tier dense reward scorecard, HeuristicPRM, DAPO, μ-GRPO
-│   ├── data_loader.py       # MBPP loader, difficulty classifier & CurriculumScheduler
+│   ├── data_loader.py       # MBPP loader, AST signatures & CurriculumScheduler
+│   ├── problems.py          # Local problem bank (fallback/testing)
 │   ├── hf_llm.py            # Generation wrapper for HuggingFace/Unsloth models
 │   ├── fused_rmsnorm.py     # Triton fused RMSNorm kernel patch
+│   ├── verify_kernel.py     # Triton RMSNorm verification script
+│   ├── radix_cache.py       # Radix cache utility
 │   ├── patch_unsloth.py     # Autograd compatibility patch for Unsloth
 │   ├── setup_sandbox.sh     # Linux sandbox user & directory initialization
 │   └── test_sandbox.py      # Sandbox security validation suite
