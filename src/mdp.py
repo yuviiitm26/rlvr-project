@@ -166,12 +166,12 @@ class MultiTurnMDP:
         "You are a Python coding assistant. Your task is to write correct "
         "Python code that passes all test assertions.\n\n"
         "RULES:\n"
-        "1. Wrap your code in a ```python code block.\n"
-        "2. Before writing code, reason about the problem inside "
-        "<think></think> tags.\n"
-        "3. Write ONLY the solution function(s). Do NOT include test code.\n"
-        "4. If you receive error feedback, analyze it carefully and fix "
-        "your solution.\n"
+        "1. Before writing code, reason about the problem inside <think></think> tags.\n"
+        "2. INSIDE your <think> tags, you MUST write your own test cases to verify your logic. "
+        "Write these tests in a ```python block containing `assert` statements.\n"
+        "3. AFTER the <think> tags, write ONLY the final solution function(s) wrapped in a ```python block. "
+        "Do NOT include test code in the final solution block.\n"
+        "4. If you receive error feedback, analyze it carefully and fix your solution.\n"
     )
 
     def __init__(
@@ -225,6 +225,8 @@ class MultiTurnMDP:
         messages = self._build_initial_messages(problem)
 
         episode_start = time.monotonic()
+        seen_codes = set()
+        current_discount = 1.0
 
         for turn_num in range(1, self.max_turns + 1):
             turn_start = time.monotonic()
@@ -235,14 +237,53 @@ class MultiTurnMDP:
             # ── Step 2: Extract code from the response ────────────
             extracted_code = self._extract_code(raw_response)
 
+            # --- Repetitive Loop Penalty ---
+            if extracted_code in seen_codes and extracted_code.strip() != '':
+                exec_result = ExecutionResult(
+                    stdout='',
+                    stderr='[RLVR PENALTY] You generated the exact same code as a previous turn.',
+                    return_code=-1,
+                    timed_out=False,
+                    elapsed_seconds=0.0,
+                    passed=False,
+                    reward=-1.0,
+                    formatted_feedback='[FAIL] Repetitive Loop: You generated the exact same code. You must try a different approach.',
+                    error_type='Repetitive_Loop',
+                    raw_code=extracted_code,
+                    error_line=-1,
+                    tests_passed=0,
+                    total_tests=0,
+                )
+                reward = -1.0
+                turn_elapsed = time.monotonic() - turn_start
+                
+                turn = Turn(
+                    turn_number=turn_num,
+                    prompt_messages=list(messages),
+                    raw_response=raw_response,
+                    extracted_code=extracted_code,
+                    execution_result=exec_result,
+                    reward=reward,
+                    elapsed_seconds=turn_elapsed,
+                )
+                trajectory.turns.append(turn)
+                trajectory.solved = False
+                trajectory.final_reward = reward
+                break
+                
+            seen_codes.add(extracted_code)
+
             # ── Step 3: Grade the code ────────────────────────────
+            # Step 2.75: Extract Self-Verification Tests
+            extracted_sv_tests = self._extract_self_tests(raw_response)
+
             exec_result = self.grader.grade(
-                extracted_code, problem["test_code"]
+                extracted_code, problem["test_code"], extracted_sv_tests
             )
 
             # ── Step 4: Compute reward ────────────────────────────
             reward = self._compute_reward(
-                exec_result, turn_num, raw_response
+                exec_result, turn_num, raw_response, current_discount
             )
 
             turn_elapsed = time.monotonic() - turn_start
@@ -273,6 +314,17 @@ class MultiTurnMDP:
             # ── Step 7: Append feedback for next turn ─────────────
             # This is the MDP state transition: the model's failed attempt
             # and the grader's feedback become part of the new state.
+            # --- Adaptive Error Discounting (Dynamic MDP) ---
+            # Update the discount factor for the NEXT turn based on the severity of the error
+            if exec_result.error_type == "Timeout":
+                current_discount *= 0.5   # Harsh penalty for infinite loops
+            elif exec_result.error_type in ["Syntax_Error", "Indentation_Error", "Name_Error"]:
+                current_discount *= 0.8   # Moderate penalty for basic syntax errors
+            elif exec_result.error_type == "Assertion_Failure":
+                current_discount *= 0.9   # Gentle penalty for logic errors
+            else:
+                current_discount *= 0.95  # Very gentle penalty for other runtime errors
+
             messages.append({"role": "assistant", "content": raw_response})
             messages.append(
                 {
@@ -341,6 +393,22 @@ class MultiTurnMDP:
     # Internal: Code Extraction
     # ────────────────────────────────────────────────────────────────
 
+    def _extract_self_tests(self, response: str) -> str:
+        """Extracts self-verification assertions written inside the <think> block."""
+        import re
+        think_match = re.search(r'<think>(.*?)</think>', response, re.DOTALL | re.IGNORECASE)
+        if not think_match:
+            return ""
+        
+        think_content = think_match.group(1)
+        blocks = re.findall(r'```python(.*?)```', think_content, re.DOTALL | re.IGNORECASE)
+        
+        sv_code = []
+        for b in blocks:
+            if 'assert ' in b:
+                sv_code.append(b.strip())
+        return "\n".join(sv_code)
+
     def _extract_code(self, response: str) -> str:
         """
         Extract Python code from the model's response.
@@ -371,7 +439,7 @@ class MultiTurnMDP:
     # ────────────────────────────────────────────────────────────────
 
     def _compute_reward(
-        self, exec_result: "ExecutionResult", turn: int, raw_response: str
+        self, exec_result: "ExecutionResult", turn: int, raw_response: str, current_discount: float = None
     ) -> float:
         """
         Compute the reward for this turn using the configured strategy.
@@ -383,4 +451,5 @@ class MultiTurnMDP:
             turn=turn,
             response=raw_response,
             config=self.reward_config,
+            current_discount=current_discount,
         )
