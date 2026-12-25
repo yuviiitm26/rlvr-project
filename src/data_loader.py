@@ -7,9 +7,53 @@ Loads the MBPP sanitized dataset from HuggingFace and provides:
   3. Clean 80/20 train/eval split
 """
 
+import ast
 import random
 from datasets import load_dataset, concatenate_datasets
 from typing import List, Dict, Tuple
+
+
+def _extract_target_signatures(code: str, test_list: List[str]) -> List[str]:
+    """
+    Extract function/class signature(s) from the reference code WITHOUT
+    leaking the implementation body.
+
+    Matches definitions against names referenced in test_list so helper
+    functions are excluded whenever possible.
+    """
+    # Collect identifier names referenced in assertions
+    referenced_names = set()
+    for test in test_list:
+        try:
+            test_tree = ast.parse(test)
+            for node in ast.walk(test_tree):
+                if isinstance(node, ast.Name):
+                    referenced_names.add(node.id)
+        except SyntaxError:
+            continue
+
+    signatures: List[str] = []
+    fallback_sigs: List[str] = []
+    try:
+        tree = ast.parse(code)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                args_str = ast.unparse(node.args)
+                ret_str = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+                sig = f"{prefix} {node.name}({args_str}){ret_str}:"
+                fallback_sigs.append(sig)
+                if node.name in referenced_names:
+                    signatures.append(sig)
+            elif isinstance(node, ast.ClassDef):
+                sig = f"class {node.name}:"
+                fallback_sigs.append(sig)
+                if node.name in referenced_names:
+                    signatures.append(sig)
+    except SyntaxError:
+        return []
+
+    return signatures if signatures else fallback_sigs[:1]
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -235,17 +279,27 @@ def get_mbpp_80_20() -> Tuple[List[Dict], List[Dict]]:
     def format_problem(row) -> Dict:
         # Combine the assertions into an executable test script
         test_code = "\n".join(row["test_list"]) + "\nprint('All tests passed!')"
-        
+
+        # Extract the expected function signature(s) so valid solutions don't
+        # fail assertions due to guessing the wrong function name or arg order.
+        signatures = _extract_target_signatures(row["code"], row["test_list"])
+        description = row["prompt"]
+        if signatures:
+            sig_block = "\n".join(signatures)
+            description = f"{description}\n\nRequired function signature:\n{sig_block}"
+
         # Auto-classify difficulty using the reference solution
         difficulty = _classify_difficulty(
             code=row["code"],
             test_list=row["test_list"],
             prompt=row["prompt"],
         )
-        
+
         return {
             "id": f"mbpp_{row['task_id']}",
-            "description": row["prompt"],
+            "description": description,
+            "raw_prompt": row["prompt"],
+            "signatures": signatures,
             "test_code": test_code,
             "test_list": row["test_list"],
             "difficulty": difficulty,

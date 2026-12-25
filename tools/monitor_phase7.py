@@ -8,11 +8,17 @@ auth = None
 headers = {}
 
 if os.path.exists(kaggle_json):
-    with open(kaggle_json, "r") as f:
+    with open(kaggle_json, "r", encoding="utf-8") as f:
         cfg = json.load(f)
     auth = (cfg["username"], cfg["key"])
 else:
-    headers["Authorization"] = "Bearer KGAT_cd9b331a7678ff3c1044b29e5c307187"
+    token = os.environ.get("KAGGLE_API_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "Missing Kaggle credentials. Configure ~/.kaggle/kaggle.json "
+            "or set the KAGGLE_API_TOKEN environment variable."
+        )
+    headers["Authorization"] = f"Bearer {token}"
 
 username = "yuvrajgosainiitm"
 slug = "rlvr-project-phase-7"

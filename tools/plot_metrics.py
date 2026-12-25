@@ -1,77 +1,177 @@
 import re
 import argparse
+import os
 import numpy as np
 import matplotlib.pyplot as plt
-import os
+
+
+def parse_training_log(log_file: str):
+    with open(log_file, "r", encoding="utf-8") as f:
+        text = f.read()
+
+    step_re = re.compile(
+        r"--- Epoch (\d+) \| Step (\d+) \| Phase (\d+) \(([^)]+)\) \| ID: ([^\s]+) ---\n"
+        r"((?:(?!--- Epoch).)*)",
+        re.DOTALL,
+    )
+
+    steps, phases, mean_rewards, solved_flags, losses, kls, lrs = [], [], [], [], [], [], []
+    for match in step_re.finditer(text):
+        _, step, phase, _, _, body = match.groups()
+        rollouts = re.findall(
+            r"Rollout \d+:\s*\d+\s*turns\s*\|\s*Reward:\s*([-\d.]+)\s*\|\s*(SOLVED|FAILED)",
+            body,
+        )
+        grpo = re.search(
+            r"\[GRPO\]\s*Loss:\s*([-\d.]+)\s*\|\s*KL:\s*([-\d.]+)(?:\s*\|\s*LR:\s*([-\d.eE+]+))?",
+            body,
+        )
+        if not grpo or not rollouts:
+            continue
+
+        rewards = [float(r) for r, _ in rollouts]
+        steps.append(int(step))
+        phases.append(int(phase))
+        mean_rewards.append(float(np.mean(rewards)))
+        solved_flags.append(1.0 if any(s == "SOLVED" for _, s in rollouts) else 0.0)
+        losses.append(float(grpo.group(1)))
+        kls.append(float(grpo.group(2)))
+        lrs.append(float(grpo.group(3)) if grpo.group(3) else np.nan)
+
+    return {
+        "steps": np.array(steps),
+        "phases": np.array(phases),
+        "mean_rewards": np.array(mean_rewards),
+        "solved_flags": np.array(solved_flags),
+        "losses": np.array(losses),
+        "kls": np.array(kls),
+        "lrs": np.array(lrs),
+    }
+
+
+def rolling_mean(arr: np.ndarray, window: int = 15) -> np.ndarray:
+    if len(arr) < window:
+        return arr
+    # Trailing moving average avoids artificial zero-padding drop-off at edges
+    out = np.empty_like(arr, dtype=float)
+    for i in range(len(arr)):
+        start = max(0, i - window + 1)
+        out[i] = np.mean(arr[start : i + 1])
+    return out
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--log_file", type=str, default="training.log", help="Path to Kaggle training stdout logs")
+    parser = argparse.ArgumentParser(description="Plot RLVR GRPO training telemetry logs.")
+    parser.add_argument("--log_file", type=str, default="training_logs.txt", help="Path to training stdout log")
+    parser.add_argument("--output", type=str, default="docs/phase7_training_metrics.png", help="Output PNG path")
+    parser.add_argument("--window", type=int, default=15, help="Rolling average window size")
     args = parser.parse_args()
-    
+
     if not os.path.exists(args.log_file):
-        print(f"Log file '{args.log_file}' not found. Please download it from Kaggle outputs.")
+        print(f"Log file '{args.log_file}' not found.")
         return
-        
-    with open(args.log_file, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-        
-    step_rewards = []
-    current_step_rewards = []
-    
-    losses = []
-    kls = []
-    
-    for line in lines:
-        # Match: "Rollout 1: 2 turns | Reward: 0.90 | SOLVED"
-        reward_match = re.search(r'Reward:\s*([\d\.]+)\s*\|', line)
-        if reward_match:
-            current_step_rewards.append(float(reward_match.group(1)))
-            
-        # Match: "  [GRPO] Loss: -0.0123 | KL: 0.0054"
-        loss_match = re.search(r'\[GRPO\] Loss:\s*([-\d\.]+)\s*\|\s*KL:\s*([-\d\.]+)', line)
-        if loss_match:
-            if current_step_rewards:
-                step_rewards.append(np.mean(current_step_rewards))
-                current_step_rewards = []
-                
-            losses.append(float(loss_match.group(1)))
-            kls.append(float(loss_match.group(2)))
-            
-    if not losses:
+
+    data = parse_training_log(args.log_file)
+    steps = data["steps"]
+    if len(steps) == 0:
         print("No GRPO metrics found in the log file.")
         return
-        
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
-    
-    # Plot 1: Mean Verifiable Reward
-    steps = range(1, len(step_rewards) + 1)
-    ax1.plot(steps, step_rewards, marker='o', color='forestgreen', linewidth=2)
-    ax1.set_title("Mean Verifiable Reward over Steps")
-    ax1.set_xlabel("Training Step (MBPP Problem)")
-    ax1.set_ylabel("Mean Discounted Reward (0 to 1)")
-    ax1.grid(True, linestyle='--', alpha=0.7)
-    
-    # Plot 2: GRPO Policy Loss & KL Divergence
-    ax2_kl = ax2.twinx()
-    
-    l1 = ax2.plot(steps, losses, label='Policy Loss', color='crimson', linewidth=2)
-    l2 = ax2_kl.plot(steps, kls, label='KL Divergence', color='royalblue', linestyle='--', linewidth=2)
-    
-    ax2.set_title("GRPO Policy Loss & KL Divergence")
-    ax2.set_xlabel("Training Step (MBPP Problem)")
-    ax2.set_ylabel("Clipped Surrogate Loss", color='crimson')
-    ax2_kl.set_ylabel("KL Approximation (k3)", color='royalblue')
-    
-    # Combine legends
-    lns = l1 + l2
-    labs = [l.get_label() for l in lns]
-    ax2.legend(lns, labs, loc="upper right")
-    
-    plt.tight_layout()
-    save_path = "telemetry_metrics.png"
-    plt.savefig(save_path, dpi=300)
-    print(f"Successfully generated telemetry graphs at: {save_path}")
+
+    os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+
+    # Identify curriculum phase transition step
+    phase_changes = [int(steps[i]) for i in range(1, len(steps)) if data["phases"][i] != data["phases"][i - 1]]
+
+    plt.style.use("seaborn-v0_8-whitegrid")
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+    fig.suptitle(
+        f"RLVR Phase 7 Training Telemetry (Qwen2.5-1.5B + GRPO, Steps 1–{int(steps[-1])})",
+        fontsize=15,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    def mark_phases(ax, label_y_frac=0.90):
+        for pc in phase_changes:
+            ax.axvline(pc, color="#6b7280", linestyle=":", linewidth=1.3, alpha=0.9)
+            ymin, ymax = ax.get_ylim()
+            ax.text(
+                pc + 3,
+                ymin + (ymax - ymin) * label_y_frac,
+                "Phase 2\n(Easy+Med)",
+                fontsize=8,
+                color="#374151",
+                va="top",
+                bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="none", alpha=0.75),
+            )
+
+    # 1. Mean Rollout Reward
+    ax = axes[0, 0]
+    ax.plot(steps, data["mean_rewards"], color="#93c5fd", linewidth=0.9, alpha=0.7, label="Per-step mean")
+    ax.plot(
+        steps,
+        rolling_mean(data["mean_rewards"], args.window),
+        color="#1d4ed8",
+        linewidth=2.2,
+        label=f"{args.window}-step rolling mean",
+    )
+    ax.axhline(0, color="#9ca3af", linewidth=0.9, linestyle="--")
+    ax.set_title("Mean Verifiable Reward (8-Tier Scorecard)", fontweight="bold")
+    ax.set_xlabel("Training Step")
+    ax.set_ylabel("Mean Rollout Reward")
+    ax.legend(loc="lower right", fontsize=9)
+    mark_phases(ax)
+
+    # 2. KL Divergence
+    ax = axes[0, 1]
+    ax.plot(steps, data["kls"], color="#7c3aed", linewidth=1.2, alpha=0.65, label="KL (k3 est.)")
+    ax.plot(
+        steps,
+        rolling_mean(data["kls"], args.window),
+        color="#4c1d95",
+        linewidth=2.2,
+        label=f"{args.window}-step rolling mean",
+    )
+    ax.set_title("Policy Drift (KL Divergence vs. Reference)", fontweight="bold")
+    ax.set_xlabel("Training Step")
+    ax.set_ylabel("KL Divergence")
+    ax.legend(loc="upper left", fontsize=9)
+    mark_phases(ax)
+
+    # 3. GRPO Clipped Surrogate Loss
+    ax = axes[1, 0]
+    ax.plot(steps, data["losses"], color="#fca5a5", linewidth=0.9, alpha=0.8, label="Per-step loss")
+    ax.plot(
+        steps,
+        rolling_mean(data["losses"], args.window),
+        color="#b91c1c",
+        linewidth=2.2,
+        label=f"{args.window}-step rolling mean",
+    )
+    ax.axhline(0, color="#9ca3af", linewidth=0.9, linestyle="--")
+    ax.set_title("GRPO Clipped Surrogate Loss", fontweight="bold")
+    ax.set_xlabel("Training Step")
+    ax.set_ylabel("Policy Loss")
+    ax.legend(loc="lower left", fontsize=9)
+    mark_phases(ax)
+
+    # 4. Learning Rate Schedule
+    ax = axes[1, 1]
+    valid_lr = ~np.isnan(data["lrs"])
+    if np.any(valid_lr):
+        ax.plot(steps[valid_lr], data["lrs"][valid_lr] * 1e5, color="#059669", linewidth=2.4)
+        ax.set_title("Learning Rate (Linear Warmup + Cosine Decay)", fontweight="bold")
+        ax.set_ylabel("Learning Rate (×1e-5)")
+    else:
+        ax.text(0.5, 0.5, "LR not logged in this file", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("Learning Rate Schedule", fontweight="bold")
+    ax.set_xlabel("Training Step")
+    mark_phases(ax, label_y_frac=0.25)
+
+    plt.tight_layout(rect=[0, 0.02, 1, 0.94])
+    plt.savefig(args.output, dpi=200, bbox_inches="tight")
+    print(f"Successfully generated telemetry graphs at: {args.output}")
+
 
 if __name__ == "__main__":
     main()

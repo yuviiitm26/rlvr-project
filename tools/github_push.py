@@ -3,11 +3,17 @@ import requests
 import json
 import base64
 
-try:
-    with open(os.path.join(os.path.dirname(__file__), "secrets.txt"), "r") as f:
-        TOKEN = f.read().strip()
-except:
-    TOKEN = os.environ.get("GITHUB_TOKEN", "REPLACE_ME")
+TOKEN = os.environ.get("GITHUB_TOKEN")
+if not TOKEN:
+    secrets_path = os.path.join(os.path.dirname(__file__), "secrets.txt")
+    if os.path.exists(secrets_path):
+        with open(secrets_path, "r", encoding="utf-8") as f:
+            TOKEN = f.read().strip()
+if not TOKEN:
+    raise RuntimeError(
+        "Missing GitHub credentials. Set the GITHUB_TOKEN environment variable "
+        "(or create a gitignored tools/secrets.txt)."
+    )
 REPO_NAME = "rlvr-project"
 username = "yuviiitm26"
 
@@ -21,7 +27,7 @@ def get_all_files(directory):
     files = []
     for root, _, filenames in os.walk(directory):
         for f in filenames:
-            if not f.endswith(".py") and not f.endswith(".ipynb") and not f.endswith(".sh") and not f.endswith(".md"):
+            if not f.endswith((".py", ".ipynb", ".sh", ".md", ".png")):
                 continue
             path = os.path.join(root, f)
             files.append(path)
@@ -48,10 +54,14 @@ def main():
     # Also grab .py and .md files in the root directory itself
     for f in os.listdir(repo_root):
         path = os.path.join(repo_root, f)
-        if os.path.isfile(path) and (f.endswith(".py") or f.endswith(".md")):
+        if os.path.isfile(path) and f.endswith((".py", ".md", ".txt")):
             files_to_push.append(path)
             
     files_to_push.append(os.path.join(repo_root, "README.md"))
+    for extra in [".gitignore", ".env.example"]:
+        extra_path = os.path.join(repo_root, extra)
+        if os.path.exists(extra_path):
+            files_to_push.append(extra_path)
     
     # Artifacts
     artifacts = [
@@ -76,11 +86,18 @@ def main():
     for filename in files_to_push:
         if not os.path.exists(filename):
             continue
-        with open(filename, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
-        
+        is_binary = filename.endswith(".png")
+        if is_binary:
+            with open(filename, "rb") as f:
+                content = base64.b64encode(f.read()).decode("ascii")
+            encoding = "base64"
+        else:
+            with open(filename, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            encoding = "utf-8"
+
         blob_url = f"https://api.github.com/repos/{username}/{REPO_NAME}/git/blobs"
-        blob_resp = requests.post(blob_url, headers=headers, json={"content": content, "encoding": "utf-8"})
+        blob_resp = requests.post(blob_url, headers=headers, json={"content": content, "encoding": encoding})
         blob_json = blob_resp.json()
         if "sha" not in blob_json:
             print(f"Error uploading {filename}: {blob_json}")

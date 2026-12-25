@@ -1,65 +1,131 @@
 # RLVR: Reinforcement Learning with Verifiable Rewards
 
-An end-to-end cloud-native framework for training small language models (SLMs) to reason, write code, and self-correct using compiler tracebacks. 
+An end-to-end framework for training small language models (SLMs) to reason, write Python, and self-correct from compiler tracebacks using **Multi-Turn GRPO** inside a hardened POSIX execution sandbox.
 
-**Core Principle:** The Python compiler is the reward function. No human-in-the-loop.
+**Core Principle:** The Python interpreter and unit tests are the reward function — zero human labeling, zero learned reward-model hacks.
 
-## 🚀 Overview
+> **Branch Guide:** `main` preserves the minimal Phase 6 baseline. The `iterations` branch contains the full 8-tier dense reward engine, `sys.settrace` execution coverage, AST cyclomatic complexity scoring, 3-phase curriculum learning, LR scheduling, and expanded MBPP split (374 train / 46 eval).
 
-This repository implements a complete pipeline to fine-tune **Qwen2.5-1.5B-Instruct** using **Group Relative Policy Optimization (GRPO)**. Instead of relying on expensive human-annotated data, the model is trained entirely by interacting with a sandboxed Python environment. It generates code, executes it, reads the tracebacks when it fails, and tries again (Multi-Turn MDP).
+---
 
-## 🛠️ Architecture & Features
+## Architecture
 
-* **Custom GRPO Trainer (`src/train_rlvr.py`)**: Implements PPO clipping, KL-Divergence penalty (to prevent catastrophic forgetting), and DAPO advantage filtering.
-* **Multi-Turn MDP (`src/mdp.py`)**: Models the interaction between the LLM and the compiler as a Reinforcement Learning Markov Decision Process. 
-* **Secure Linux Sandbox (`src/sandbox_grader.py`)**: Uses `unshare` and `setrlimit` to safely execute model-generated code in isolated namespaces without Docker overhead.
-* **Unsloth Integration**: Optimized for single-GPU (Kaggle T4 16GB) training using 4-bit quantization and LoRA adapters.
-* **Dataset Loader (`src/data_loader.py`)**: Automatically partitions the MBPP (Mostly Basic Python Problems) dataset for training and evaluation.
-
-## 📂 Repository Structure
-
-```
-rlvr-project/
-├── src/
-│   ├── train_rlvr.py      # Core GRPO training loop
-│   ├── eval_rlvr.py       # Final evaluation script
-│   ├── mdp.py             # Multi-Turn MDP orchestrator
-│   ├── sandbox_grader.py  # Secure Subprocess execution engine
-│   ├── hf_llm.py          # HuggingFace LLM generation interface
-│   ├── rewards.py         # Reward computation (binary, discounted, GRPO)
-│   ├── data_loader.py     # MBPP dataset loader
-│   ├── problems.py        # Local problem bank (fallback/testing)
-│   └── setup_sandbox.sh   # Sandbox permissions script
-├── tools/                 # Scripts for API interaction and repo management
-├── kaggle_deploy/         # Automated deployment notebooks for training
-├── eval_deploy/           # Output artifacts and evaluation results
-├── docs/                  # Project execution reports and architecture docs
-└── historical_logs/       # Archived stdout logs from Kaggle runs
+```mermaid
+flowchart LR
+    P["MBPP Problem\n(3-Phase Curriculum)"] --> LLM["Qwen2.5-1.5B-Instruct\n(4-bit Unsloth + LoRA)"]
+    LLM -->|"<think> + Python code"| SB["POSIX Sandbox\n(setuid/setrlimit + timeout)"]
+    SB -->|"stdout / traceback\n(Turn 1 → Turn 3)"| MDP["Multi-Turn MDP\n(-100 env token masking)"]
+    MDP -->|"Execution + AST +\nsys.settrace metrics"| R["8-Tier Verifiable\nReward Scorecard"]
+    R --> GRPO["GRPO + DAPO\n+ KL Penalty + μ-GRPO"]
+    GRPO -->|"Linear Warmup +\nCosine Decay"| LLM
 ```
 
-## 📊 Evaluation Results (Phase 6)
+---
 
-After training the Qwen2.5-1.5B-Instruct model for 2 epochs on the MBPP training set, we evaluated both the fine-tuned model and the raw base model on a held-out dataset of 20 MBPP problems using Greedy Decoding (Temperature = 0.0) with up to 3 self-correction turns.
+## Key Features (`iterations` branch)
 
-| Model Setup | Pass Rate on Held-Out Eval |
+* **Custom Multi-Turn GRPO Trainer ([`src/grpo_trainer.py`](src/grpo_trainer.py), [`src/train_rlvr.py`](src/train_rlvr.py))**: Implements PPO clipped surrogate loss, adaptive KL penalty against the reference policy (preventing catastrophic forgetting), DAPO zero-variance batch skipping, `-100` loss masking over environment/prompt tokens, and inverse-frequency advantage scaling (μ-GRPO).
+* **8-Tier Verifiable Reward Scorecard ([`src/rewards.py`](src/rewards.py))**:
+  1. **Format Compliance (+0.2)** — `<think>...</think>` reasoning followed by fenced ` ```python ` code blocks.
+  2. **Syntax & Compilation (+0.3)** — Independent credit for valid Python AST / runtime execution past syntax checks.
+  3. **Logic & Execution Coverage (+1.0)** — Partial test pass ratio scaled by line execution coverage via a zero-dependency `sys.settrace()` hook (penalizes dead/hallucinated code) and adaptive turn discounting.
+  4. **Algorithmic Speed (+0.5)** — Rewards fast passing solutions (`<0.1s`: +0.5, `<0.5s`: +0.2).
+  5. **Length Penalty (-0.5 max)** — Discourages verbose rambling (`-0.05` per 1,000 characters).
+  6. **Heuristic Process Reward (+0.5)** — Evaluates reasoning structure, planning, edge-case awareness, reflection, and complexity analysis inside `<think>` tags (`HeuristicPRM`, designed to be swappable with a neural PRM).
+  7. **Self-Verification (+0.5)** — Rewards models that generate and pass their own assertions alongside the real tests.
+  8. **AST Cyclomatic Complexity (-0.3 to +0.2)** — Rewards flat, readable Python (`complexity <= 3`: +0.2) and penalizes deeply nested branching/loops (`>10`: -0.3).
+* **Hardened POSIX Sandbox ([`src/sandbox_grader.py`](src/sandbox_grader.py))**: Executes untrusted LLM code using `preexec_fn` privilege dropping (`os.setuid`, `os.setgid`, `os.setgroups([])`), kernel resource limits (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_FSIZE`), minimal environment isolation, wall-clock timeouts, and output truncation.
+* **3-Phase Curriculum Learning ([`src/data_loader.py`](src/data_loader.py))**: Loads `google-research-datasets/mbpp` (`sanitized`, 420 problems split **374 train / 46 eval**), auto-classifies difficulty from reference solutions (**285 Easy / 85 Medium / 4 Hard**), and stages training:
+  * **Phase 1 (Steps 1–150):** Easy only
+  * **Phase 2 (Steps 151–400):** Easy + Medium
+  * **Phase 3 (Steps 401+):** All difficulties
+* **Learning Rate Scheduling**: `SequentialLR` combining 10% linear warmup with cosine annealing decay.
+* **Single-GPU Efficiency**: 4-bit QLoRA via Unsloth with Triton-fused RMSNorm patching (`src/fused_rmsnorm.py`), runnable on a single Kaggle Tesla T4 (16 GB VRAM).
+
+---
+
+## Results & Telemetry
+
+### Phase 6 — Held-Out Evaluation (Baseline Pipeline)
+Evaluated `Qwen2.5-1.5B-Instruct` on 20 held-out MBPP problems (greedy decoding, `temperature=0.0`, up to 3 self-correction turns):
+
+| Model Setup | Held-Out Pass Rate |
 | :--- | :--- |
-| **Qwen2.5-1.5B (Base Model)** | **15.0%** (3/20 solved) |
-| **RLVR Fine-Tuned (2 Epochs)** | **15.0%** (3/20 solved) |
+| **Qwen2.5-1.5B-Instruct (Base)** | **15.0%** (3/20) |
+| **RLVR Fine-Tuned (Phase 5, 2 epochs)** | **15.0%** (3/20) |
 
-### Key Takeaways:
-1. **Zero Degradation (No Catastrophic Forgetting):** The most common failure mode in LLM RL is "reward hacking", where the model exploits the reward function at the cost of its fundamental capabilities. The fine-tuned model maintained the exact same pass rate as the baseline, demonstrating that our **KL-Divergence penalty** and **DAPO Advantage Filtering** algorithms successfully anchored the policy.
-2. **Emergence of Multi-Turn Reasoning:** While the absolute pass rate on the unseen evaluation set did not increase after only 2 epochs, the training logs conclusively demonstrated a massive behavioral shift. The model learned to output thoughts within `<think>` tags and actively utilized the sandbox feedback loop. We observed numerous rollouts where the model failed on Turn 1 with syntax errors, read the traceback, and successfully repaired its own code to solve the problem by Turn 3.
+* **Takeaway:** Zero degradation (no reward hacking or catastrophic forgetting) under KL-anchored GRPO, alongside emergent `<think>` formatting and multi-turn traceback repair during training.
 
-## ⚙️ Quick Start (Kaggle)
+### Phase 7 — Full Pipeline Run (`iterations` branch, T4 GPU)
+Trained with the 8-tier reward scorecard, 3-phase curriculum scheduler, and LR warmup + cosine decay. Run reached **Step 225 / 748** before cancellation (checkpoints saved every 50 steps):
 
-1. Clone this repository into a Kaggle Notebook.
-2. Run `!./src/setup_sandbox.sh` to initialize the secure Linux namespaces.
-3. Run `!python src/train_rlvr.py` to begin the GRPO loop.
-4. Run `!python src/eval_rlvr.py` to evaluate the generated LoRA adapters.
+| Phase | Steps Completed | Steps With ≥1 Solved Rollout | Mean Rollout Reward |
+| :--- | :--- | :--- | :--- |
+| **Phase 1 (Easy)** | 150 | 6 / 150 (4.0%) | 0.081 |
+| **Phase 2 (Easy + Medium)** | 75 | 4 / 75 (5.3%) | 0.035 |
 
-## 🔮 Future Work
+* **Training Stability:** Mean KL divergence stayed tightly bounded at **0.0020** (max **0.0103**), mean clipped surrogate loss **-0.0003**, and LR smoothly warmed up from `3.14e-6` → `5.00e-5` before cosine decay.
+* **MBPP Prompt Signature Fix (Implemented after Phase 7):** During Phase 7, `data_loader.py` passed only `row["prompt"]` without the target function name/signature from `test_list`, causing valid solutions to fail assertions on name mismatches. `data_loader.py` now extracts the exact leak-free `def ...:` signature via `ast` and appends it to every prompt.
 
-With the RLVR architecture now fully proven and 100% stable, future improvements will focus on scaling:
-- **Scale the Model:** Upgrade from Qwen-1.5B to Llama-3-8B.
-- **Scale the Data:** Train on 10,000+ generic Python problems.
-- **Scale the Compute:** Train for thousands of steps to deeply ingrain the multi-turn debugging behavior.
+![RLVR Phase 7 Training Telemetry](docs/phase7_training_metrics.png)
+
+---
+
+## Repository Structure
+
+```text
+rlvr-framework/
+├── src/
+│   ├── train_rlvr.py        # Multi-turn GRPO training loop & checkpointing
+│   ├── grpo_trainer.py      # Optimizer, GradScaler, LR scheduler & KL controller
+│   ├── eval_rlvr.py         # Held-out MBPP evaluation script
+│   ├── mdp.py               # Multi-turn MDP orchestrator & trajectory builder
+│   ├── sandbox_grader.py    # POSIX sandbox + sys.settrace coverage instrumentation
+│   ├── rewards.py           # 8-tier dense reward scorecard, HeuristicPRM, DAPO, μ-GRPO
+│   ├── data_loader.py       # MBPP loader, difficulty classifier & CurriculumScheduler
+│   ├── hf_llm.py            # Generation wrapper for HuggingFace/Unsloth models
+│   ├── fused_rmsnorm.py     # Triton fused RMSNorm kernel patch
+│   ├── patch_unsloth.py     # Autograd compatibility patch for Unsloth
+│   ├── setup_sandbox.sh     # Linux sandbox user & directory initialization
+│   └── test_sandbox.py      # Sandbox security validation suite
+├── kaggle_deploy/           # Notebooks & API deployment scripts for Kaggle T4
+├── eval_deploy/             # Evaluation notebook & Phase 6 report
+├── tools/                   # Log analysis, plotting (plot_metrics.py) & sync utilities
+├── docs/                    # Architecture notes, reports & telemetry plots
+├── requirements.txt         # Python dependencies
+├── .env.example             # Environment variable template (no secrets committed)
+└── .gitignore
+```
+
+---
+
+## Quick Start
+
+### 1. Environment & Credentials
+```bash
+pip install -r requirements.txt
+cp .env.example .env  # or export KAGGLE_API_TOKEN / GITHUB_TOKEN in your shell
+```
+For Kaggle API scripts, either configure `~/.kaggle/kaggle.json` or set `KAGGLE_API_TOKEN`. **Never commit tokens or `.env` files.**
+
+### 2. Run on Kaggle (Linux + GPU)
+```bash
+git clone -b iterations https://github.com/yuviiitm26/rlvr-project.git
+cd rlvr-project
+chmod +x src/setup_sandbox.sh
+./src/setup_sandbox.sh
+python src/train_rlvr.py --from_scratch 2>&1 | tee training_logs.txt
+```
+
+### 3. Plot Training Telemetry
+```bash
+python tools/plot_metrics.py --log_file training_logs.txt --output docs/phase7_training_metrics.png
+```
+
+---
+
+## Roadmap
+- [x] **Fix MBPP Prompt Signatures**: Extract leak-free target `def`/`class` signatures via AST and include them in prompts.
+- [x] **Upgrade Evaluation Harness**: Auto-discover Phase 7 checkpoints and log Pass@1, Pass@K, self-correction lift, Turn-1 format compliance, difficulty breakdown, and error taxonomy to JSON.
+- [ ] **Re-run Training & Evaluation on Kaggle**: Execute Phase 7+ with the fixed prompt signatures and benchmark the checkpoint vs. base model on the 46 held-out problems.
+- [ ] **Scale Up**: Train 7B/8B coding models on larger multi-benchmark datasets with extended rollouts (A10G / L4 / A100).
