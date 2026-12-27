@@ -7,6 +7,7 @@ An end-to-end post-training framework for teaching coding LLMs to reason, write 
 > **Branch Guide:** `main` preserves the minimal security-hardened Phase 6 baseline. The `iterations` branch contains the full 8-tier dense reward engine, `sys.settrace` execution coverage, AST cyclomatic complexity scoring, leak-free AST function signatures, 3-phase curriculum learning, BF16 / Colab Pro L4 & A100 support, 4-prompt gradient accumulation, and `Qwen2.5-Coder-7B` results.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yuviiitm26/rlvr-project/blob/iterations/colab_deploy/rlvr_colab_pro.ipynb)
+[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwen2.5--coder--7b--rlvr--grpo--lora-yellow)](https://huggingface.co/yuviiitm/qwen2.5-coder-7b-rlvr-grpo-lora)
 
 ---
 
@@ -48,6 +49,8 @@ flowchart LR
 ## Results & Telemetry
 
 ### Phase 8 — `Qwen2.5-Coder-7B-Instruct` on Colab Pro NVIDIA L4 (22 GB, BF16)
+**Published QLoRA Adapters:** [`yuviiitm/qwen2.5-coder-7b-rlvr-grpo-lora`](https://huggingface.co/yuviiitm/qwen2.5-coder-7b-rlvr-grpo-lora)
+
 Trained for **200 steps** (**45 GRPO optimizer updates**, `group_size=4`, `grad_accum_steps=4`, `lora_r=16`, `lr=2e-5` with 10% linear warmup + cosine decay, `phase1_end=40`, `phase2_end=120`) and evaluated on all **46 held-out MBPP problems** (greedy decoding `temperature=0.0`, up to 3 self-correction turns):
 
 | Metric | `Qwen2.5-Coder-7B` Base | RLVR Fine-Tuned (200 steps) | Delta |
