@@ -23,7 +23,7 @@ def parse_training_log(log_file: str):
             body,
         )
         grpo = re.search(
-            r"\[GRPO\]\s*Loss:\s*([-\d.]+)\s*\|\s*KL:\s*([-\d.]+)(?:\s*\|\s*LR:\s*([-\d.eE+]+))?",
+            r"\[GRPO[^\]]*\]\s*Loss:\s*([-\d.]+)\s*\|\s*KL:\s*([-\d.]+)(?:\s*\|\s*LR:\s*([-\d.eE+]+))?",
             body,
         )
         if not grpo or not rollouts:

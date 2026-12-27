@@ -356,12 +356,19 @@ def composite_reward(
 # ════════════════════════════════════════════════════════════════════
 
 def compute_grpo_advantages(
-    rewards: List[float], codes: List[str] = None, epsilon: float = 1e-6
+    rewards: List[float],
+    codes: List[str] = None,
+    epsilon: float = 1e-6,
+    std_floor: float = 0.1,
 ) -> List[float]:
     """
-    Compute GRPO group-relative advantages.
+    Compute GRPO group-relative advantages with small-std damping:
 
-        A_i = (r_i - mean(R)) / (std(R) + ε)
+        A_i = (r_i - mean(R)) / max(std(R), std_floor)
+
+    Using std_floor (Dr. GRPO-style variance damping) prevents tiny dense-reward
+    differences (e.g. length penalty noise on 4/4-pass batches) from exploding
+    into large ±1.5 advantages while keeping normal pass/fail batches unchanged.
 
     If `codes` is provided, applies μ-GRPO (Inverse Frequency Scaling):
     Advantages are divided by the frequency of identical generated code strings
@@ -370,23 +377,24 @@ def compute_grpo_advantages(
     n = len(rewards)
     if n == 0:
         return []
-        
+
     mean_r = sum(rewards) / n
     variance = sum((r - mean_r) ** 2 for r in rewards) / n
     std_r = variance ** 0.5
 
-    # Zero-variance guard (DAPO will skip these, but we handle gracefully)
+    # Zero-variance guard
     if std_r < epsilon:
         return [0.0] * n
 
-    advantages = [(r - mean_r) / (std_r + epsilon) for r in rewards]
+    denom = max(std_r, std_floor)
+    advantages = [(r - mean_r) / denom for r in rewards]
 
     # μ-GRPO Inverse Frequency Scaling
     if codes is not None and len(codes) == len(advantages):
         freqs = {}
         for c in codes:
             freqs[c] = freqs.get(c, 0) + 1
-        
+
         for i, c in enumerate(codes):
             advantages[i] = advantages[i] / freqs[c]
 
@@ -394,32 +402,31 @@ def compute_grpo_advantages(
 
 
 def should_skip_batch_dapo(
-    rewards: List[float], epsilon: float = 1e-6
+    rewards: List[float],
+    solved_flags: List[bool] = None,
+    epsilon: float = 1e-6,
+    min_std: float = 0.08,
+    same_outcome_min_spread: float = 0.25,
 ) -> bool:
     """
-    DAPO dynamic sampling: detect zero-variance reward batches.
+    DAPO dynamic sampling: skip uninformative / noise-only reward batches.
 
-    If all G completions for a prompt receive the same reward (all pass
-    or all fail), the gradient signal is exactly zero — no completion
-    is better or worse than any other. Training on these batches wastes
-    compute and can introduce noise.
-
-    DAPO prunes these batches from the training set, focusing compute
-    on prompts that produce *informative* reward variance.
-
-    Args:
-        rewards:  List of rewards for G completions.
-        epsilon:  Threshold for "effectively zero" variance.
-
-    Returns:
-        True if the batch should be skipped (zero variance).
-
-    Example:
-        >>> should_skip_batch_dapo([1.0, 1.0, 1.0])  # All pass
-        True
-        >>> should_skip_batch_dapo([0.0, 0.0, 0.0])  # All fail
-        True
-        >>> should_skip_batch_dapo([1.0, 0.0, 0.9])  # Mixed
-        False
+    With dense 8-tier rewards (length penalty, HeuristicPRM), a 4/4-pass or
+    4/4-fail batch rarely has *literally* zero variance (e.g. [1.82, 1.84, 1.81, 1.83]).
+    Skipping batches with std < min_std, or same pass/fail outcome with
+    reward spread < same_outcome_min_spread, prevents GRPO from amplifying
+    length/keyword noise into destructive policy updates.
     """
-    return float(np.std(rewards)) < epsilon
+    if len(rewards) < 2:
+        return True
+
+    std_r = float(np.std(rewards))
+    if std_r < max(epsilon, min_std):
+        return True
+
+    if solved_flags is not None and len(solved_flags) == len(rewards):
+        all_same_outcome = all(solved_flags) or not any(solved_flags)
+        if all_same_outcome and (max(rewards) - min(rewards)) < same_outcome_min_spread:
+            return True
+
+    return False

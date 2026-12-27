@@ -127,6 +127,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--epochs", type=int, default=2, help="Number of training epochs (default: 2).")
     parser.add_argument("--group_size", type=int, default=4, help="GRPO rollouts G per problem (4 on T4, 6 on L4, 8 on A100).")
+    parser.add_argument("--grad_accum_steps", type=int, default=4, help="Accumulate gradients over N informative prompts before optimizer step (default: 4).")
     parser.add_argument("--lr", type=float, default=5e-5, help="Peak learning rate (default: 5e-5; try 2e-5 for 7B).")
     parser.add_argument("--beta_kl", type=float, default=0.04, help="KL penalty coefficient (default: 0.04).")
     parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank (default: 16; try 32 on A100).")
@@ -163,7 +164,7 @@ def main():
     print("=" * 60)
     print("RLVR Multi-Turn GRPO Training (MBPP + -100 Masking)")
     print(f"GPU: {gpu_name} | Precision: {'BF16' if use_bf16 else 'FP16'}")
-    print(f"Model: {args.model_name} | Group Size: {args.group_size} | LR: {args.lr}")
+    print(f"Model: {args.model_name} | Group Size: {args.group_size} | Grad Accum: {args.grad_accum_steps} | LR: {args.lr}")
     print(f"Output Dir: {os.path.abspath(args.output_dir)}")
     print("=" * 60)
 
@@ -244,12 +245,14 @@ def main():
         reward_config=RewardConfig(discount_gamma=0.9, format_reward_weight=0.5),
     )
 
-    # Calculate steps for LR Scheduler
+    # Calculate optimizer updates for LR Scheduler (scaled by grad_accum_steps)
     total_steps_per_epoch = len(train_problems)
     total_training_steps = args.epochs * total_steps_per_epoch
     if args.max_steps is not None:
         total_training_steps = min(total_training_steps, args.max_steps)
-    warmup_steps = max(10, int(total_training_steps * 0.1))  # 10% warmup
+    grad_accum = max(1, args.grad_accum_steps)
+    total_opt_steps = max(1, (total_training_steps + grad_accum - 1) // grad_accum)
+    warmup_steps = max(5, int(total_opt_steps * 0.1))  # 10% warmup
 
     trainer = GRPOTrainer(
         model=model,
@@ -257,19 +260,50 @@ def main():
         group_size=args.group_size,
         lr=args.lr,
         beta_kl=args.beta_kl,
-        total_steps=total_training_steps,
+        total_steps=total_opt_steps,
         warmup_steps=warmup_steps,
         use_bf16=use_bf16,
     )
 
     # Fast-forward LR scheduler when resuming from a checkpoint
-    if start_step > 0 and hasattr(trainer, "scheduler") and trainer.scheduler is not None:
-        for _ in range(start_step):
+    resume_opt_steps = start_step // grad_accum
+    if resume_opt_steps > 0 and hasattr(trainer, "scheduler") and trainer.scheduler is not None:
+        for _ in range(resume_opt_steps):
             trainer.scheduler.step()
-        print(f"[Scheduler] Fast-forwarded LR scheduler to step {start_step} (LR={trainer.scheduler.get_last_lr()[0]:.2e})")
+        print(f"[Scheduler] Fast-forwarded LR scheduler by {resume_opt_steps} opt steps (LR={trainer.scheduler.get_last_lr()[0]:.2e})")
 
     global_step = 0
+    opt_step = resume_opt_steps
+    accum_count = 0
+    accum_loss = 0.0
+    accum_kl = 0.0
     stop_early = False
+    trainer.optimizer.zero_grad()
+
+    def _run_optimizer_step():
+        nonlocal opt_step, accum_count, accum_loss, accum_kl
+        if accum_count == 0:
+            return
+        trainer.scaler.unscale_(trainer.optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), trainer.max_grad_norm)
+        trainer.scaler.step(trainer.optimizer)
+        trainer.scaler.update()
+        trainer.optimizer.zero_grad()
+        opt_step += 1
+
+        if hasattr(trainer, "scheduler") and trainer.scheduler is not None:
+            trainer.scheduler.step()
+            current_lr = trainer.scheduler.get_last_lr()[0]
+        else:
+            current_lr = trainer.optimizer.param_groups[0]["lr"]
+
+        print(
+            f"  [GRPO Opt #{opt_step}] Loss: {accum_loss / accum_count:.4f} | "
+            f"KL: {accum_kl / accum_count:.4f} | LR: {current_lr:.2e}"
+        )
+        accum_count = 0
+        accum_loss = 0.0
+        accum_kl = 0.0
 
     for epoch in range(args.epochs):
         print(f"\n{'=' * 40}")
@@ -312,16 +346,16 @@ def main():
                 print(f"  Rollout {g + 1}: {traj.num_turns} turns | Reward: {traj.final_reward:.2f} | {status}")
 
             rewards = [t.final_reward for t in trajectories]
-            if should_skip_batch_dapo(rewards):
-                print("  [DAPO] Zero variance, skipping update.")
+            solved_flags = [t.solved for t in trajectories]
+            if should_skip_batch_dapo(rewards, solved_flags=solved_flags):
+                print("  [DAPO] Low/noise-only variance, skipping update.")
                 continue
 
             codes = [t.turns[-1].extracted_code if t.turns else "" for t in trajectories]
             advantages = compute_grpo_advantages(rewards, codes=codes)
 
-            # --- Multi-Turn MURPHY Backward Pass ---
+            # --- Multi-Turn MURPHY Backward Pass (with Gradient Accumulation) ---
             model.train()
-            trainer.optimizer.zero_grad()
 
             total_loss = 0.0
             total_kl = 0.0
@@ -382,7 +416,7 @@ def main():
                 # exp(log(pi_ref / pi_theta)) - log(pi_ref / pi_theta) - 1
                 ref_log_ratio = torch.clamp((ref_log_probs - new_log_probs) * loss_mask, min=-20.0, max=20.0)
                 kl = ((torch.exp(ref_log_ratio) - ref_log_ratio - 1.0) * loss_mask).sum() / loss_mask.sum()
-                loss = (policy_loss + trainer.beta_kl * kl) / trainer.group_size
+                loss = (policy_loss + trainer.beta_kl * kl) / (trainer.group_size * grad_accum)
 
                 trainer.scaler.scale(loss).backward()
 
@@ -397,24 +431,28 @@ def main():
             if valid_trajs == 0:
                 continue
 
-            trainer.scaler.unscale_(trainer.optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), trainer.max_grad_norm)
-            trainer.scaler.step(trainer.optimizer)
-            trainer.scaler.update()
+            step_loss = total_loss / valid_trajs
+            step_kl = total_kl / valid_trajs
+            accum_count += 1
+            accum_loss += step_loss
+            accum_kl += step_kl
 
-            if hasattr(trainer, "scheduler") and trainer.scheduler is not None:
-                trainer.scheduler.step()
-                current_lr = trainer.scheduler.get_last_lr()[0]
+            if accum_count >= grad_accum:
+                _run_optimizer_step()
             else:
-                current_lr = trainer.optimizer.param_groups[0]["lr"]
-
-            print(
-                f"  [GRPO] Loss: {total_loss / valid_trajs:.4f} | "
-                f"KL: {total_kl / valid_trajs:.4f} | LR: {current_lr:.2e}"
-            )
+                current_lr = (
+                    trainer.scheduler.get_last_lr()[0]
+                    if hasattr(trainer, "scheduler") and trainer.scheduler is not None
+                    else trainer.optimizer.param_groups[0]["lr"]
+                )
+                print(
+                    f"  [GRPO] Loss: {step_loss:.4f} | KL: {step_kl:.4f} | "
+                    f"LR: {current_lr:.2e} (accum {accum_count}/{grad_accum})"
+                )
 
             # Mid-epoch checkpointing (saves to --output_dir, e.g. Google Drive)
             if args.save_every > 0 and global_step % args.save_every == 0:
+                _run_optimizer_step()
                 checkpoint_dir = os.path.join(args.output_dir, f"grpo_checkpoint_step_{global_step}")
                 print(f"  [Save] Mid-epoch checkpoint to {checkpoint_dir}...")
                 model.save_pretrained(checkpoint_dir)
@@ -422,10 +460,12 @@ def main():
         if stop_early:
             break
 
+        _run_optimizer_step()
         checkpoint_dir = os.path.join(args.output_dir, f"grpo_checkpoint_epoch_{epoch + 1}")
         print(f"Saving epoch checkpoint to {checkpoint_dir}...")
         model.save_pretrained(checkpoint_dir)
 
+    _run_optimizer_step()
     final_dir = os.path.join(args.output_dir, "grpo_saved_lora")
     print("=" * 60)
     print(f"Training Complete! Saving final QLoRA Adapters to {final_dir}")
