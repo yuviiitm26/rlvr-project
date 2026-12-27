@@ -38,7 +38,11 @@ def parse_training_log(log_file: str):
         kls.append(float(grpo.group(2)))
         lrs.append(float(grpo.group(3)) if grpo.group(3) else np.nan)
 
+    model_match = re.search(r"Model:\s*([^\s|]+)", text)
+    detected_model = model_match.group(1).split("/")[-1].replace("-bnb-4bit", "") if model_match else "RLVR"
+
     return {
+        "model": detected_model,
         "steps": np.array(steps),
         "phases": np.array(phases),
         "mean_rewards": np.array(mean_rewards),
@@ -65,6 +69,7 @@ def main():
     parser.add_argument("--log_file", type=str, default="training_logs.txt", help="Path to training stdout log")
     parser.add_argument("--output", type=str, default="docs/phase7_training_metrics.png", help="Output PNG path")
     parser.add_argument("--window", type=int, default=15, help="Rolling average window size")
+    parser.add_argument("--model_label", type=str, default=None, help="Optional model name override for plot title")
     args = parser.parse_args()
 
     if not os.path.exists(args.log_file):
@@ -79,26 +84,32 @@ def main():
 
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
 
-    # Identify curriculum phase transition step
-    phase_changes = [int(steps[i]) for i in range(1, len(steps)) if data["phases"][i] != data["phases"][i - 1]]
+    # Identify curriculum phase transitions with accurate target phase numbers
+    phase_changes = [
+        (int(steps[i]), int(data["phases"][i]))
+        for i in range(1, len(steps))
+        if data["phases"][i] != data["phases"][i - 1]
+    ]
+    phase_labels = {1: "Phase 1\n(Easy)", 2: "Phase 2\n(Easy+Med)", 3: "Phase 3\n(All)"}
+    model_title = args.model_label or data.get("model", "RLVR")
 
     plt.style.use("seaborn-v0_8-whitegrid")
     fig, axes = plt.subplots(2, 2, figsize=(14, 9))
     fig.suptitle(
-        f"RLVR Phase 7 Training Telemetry (Qwen2.5-1.5B + GRPO, Steps 1–{int(steps[-1])})",
+        f"RLVR Training Telemetry ({model_title} + GRPO, Steps {int(steps[0])}–{int(steps[-1])})",
         fontsize=15,
         fontweight="bold",
         y=0.98,
     )
 
     def mark_phases(ax, label_y_frac=0.90):
-        for pc in phase_changes:
+        for pc, target_phase in phase_changes:
             ax.axvline(pc, color="#6b7280", linestyle=":", linewidth=1.3, alpha=0.9)
             ymin, ymax = ax.get_ylim()
             ax.text(
-                pc + 3,
+                pc + 2,
                 ymin + (ymax - ymin) * label_y_frac,
-                "Phase 2\n(Easy+Med)",
+                phase_labels.get(target_phase, f"Phase {target_phase}"),
                 fontsize=8,
                 color="#374151",
                 va="top",
