@@ -41,11 +41,11 @@ DEFAULT_CHECKPOINT_CANDIDATES = [
 ]
 
 
-def resolve_model_path(explicit_path: str | None) -> tuple[str, str]:
+def resolve_model_path(explicit_path: str | None, base_model_name: str) -> tuple[str, str]:
     """Return (model_path_or_id, label) based on CLI override or auto-discovery."""
     if explicit_path:
         if explicit_path.lower() == "base":
-            return BASE_MODEL_NAME, "base"
+            return base_model_name, f"base ({base_model_name})"
         if not os.path.exists(explicit_path):
             raise FileNotFoundError(f"Requested --lora_path does not exist: {explicit_path}")
         return explicit_path, explicit_path
@@ -54,16 +54,28 @@ def resolve_model_path(explicit_path: str | None) -> tuple[str, str]:
         if os.path.exists(candidate):
             return candidate, candidate
 
-    return BASE_MODEL_NAME, "base (fallback — no LoRA checkpoint found)"
+    return base_model_name, f"base ({base_model_name}, fallback — no LoRA checkpoint found)"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate RLVR model on held-out MBPP split.")
     parser.add_argument(
+        "--model_name",
+        type=str,
+        default=BASE_MODEL_NAME,
+        help="Base model ID used when --lora_path=base (default: unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit).",
+    )
+    parser.add_argument(
         "--lora_path",
         type=str,
         default=None,
         help="Path to LoRA checkpoint directory, or 'base' to evaluate the base model.",
+    )
+    parser.add_argument(
+        "--max_seq_length",
+        type=int,
+        default=4096,
+        help="Max sequence length for inference (default: 4096).",
     )
     parser.add_argument(
         "--max_problems",
@@ -97,13 +109,15 @@ def main():
     if args.max_problems is not None:
         eval_problems = eval_problems[: args.max_problems]
 
-    model_to_load, model_label = resolve_model_path(args.lora_path)
-    print(f"[Model] Loading: {model_label}")
+    model_to_load, model_label = resolve_model_path(args.lora_path, args.model_name)
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    print(f"[Model] Loading: {model_label} | Precision: {'BF16' if use_bf16 else 'FP16'}")
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=model_to_load,
-        max_seq_length=3072,
-        dtype=torch.float16,
+        max_seq_length=args.max_seq_length,
+        dtype=compute_dtype,
         load_in_4bit=True,
     )
 

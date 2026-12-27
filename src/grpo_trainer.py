@@ -37,6 +37,7 @@ class GRPOTrainer:
         max_grad_norm: float = 1.0,
         total_steps: int = 200,
         warmup_steps: int = 20,
+        use_bf16: bool = False,
     ):
         """
         Args:
@@ -62,9 +63,10 @@ class GRPOTrainer:
             weight_decay=0.01,
         )
 
-        # GradScaler for mixed-precision: prevents FP16 underflow/overflow
-        # during backward pass by dynamically scaling the loss.
-        self.scaler = GradScaler()
+        # GradScaler for mixed-precision: needed for FP16 (e.g. T4), disabled for BF16 (A100/L4)
+        self.use_bf16 = use_bf16
+        self.compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+        self.scaler = GradScaler(enabled=not use_bf16)
         
         # Learning Rate Schedulers (Warmup + Cosine Decay)
         # Prevents early chaotic gradients and late overshooting.
@@ -203,7 +205,7 @@ class GRPOTrainer:
             mask = old_data["mask"]  # [seq_len-1]
 
             # Compute current policy log-probs (WITH gradients)
-            with autocast(device_type="cuda", dtype=torch.float16):
+            with autocast(device_type="cuda", dtype=self.compute_dtype):
                 new_log_probs, new_mask = self._compute_log_probs(
                     prompt_str, response_str
                 )
