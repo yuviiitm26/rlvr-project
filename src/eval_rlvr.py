@@ -135,7 +135,13 @@ def main():
     FastLanguageModel.for_inference(model)
 
     # Greedy decoding for deterministic evaluation
-    llm = HuggingFaceLLM(model=model, tokenizer=tokenizer, temperature=0.0, max_new_tokens=1024)
+    llm = HuggingFaceLLM(
+        model=model,
+        tokenizer=tokenizer,
+        temperature=0.0,
+        max_new_tokens=1024,
+        max_input_length=max(1024, args.max_seq_length - 1024),
+    )
     grader = PythonJailGrader(use_sandbox=True)
     mdp = MultiTurnMDP(
         grader=grader,
@@ -161,20 +167,10 @@ def main():
         diff = problem.get("difficulty", "unknown")
         print(f"\n--- Eval {i + 1}/{total} | {problem['id']} ({diff.upper()}) ---")
 
-        problem_prompt = (
-            "You are an expert Python programmer. You must strictly follow this format:\n"
-            "<think>\n"
-            "Step-by-step reasoning goes here...\n"
-            "</think>\n"
-            "```python\n"
-            "# Final working code goes here\n"
-            "```\n\n"
-            f"Problem: {problem['description']}"
-        )
-
+        # Pass problem directly so eval matches MultiTurnMDP.SYSTEM_PROMPT identically to training
         problem_dict = {
             "id": problem["id"],
-            "description": problem_prompt,
+            "description": problem["description"],
             "test_code": problem["test_code"],
         }
 

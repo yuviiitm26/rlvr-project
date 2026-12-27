@@ -29,37 +29,68 @@ DEFAULT_MODEL_NAME = "unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit"
 
 def build_masked_trajectory(tokenizer, turns, max_length=4096):
     """
-    Constructs the multi-turn trajectory input_ids and a labels tensor.
-    Tokens belonging to the User Prompt and Sandbox Tracebacks are masked with -100.
-    Tokens inside the Assistant's <think> and ```python``` blocks receive gradients.
+    Constructs the exact multi-turn trajectory input_ids and labels tensor
+    WITHOUT duplicating earlier turns and WITH the system prompt preserved.
+
+    Uses the complete conversation from turns[-1] and aligns assistant response
+    spans via chat-template prefix diffs:
+      - system prompt, user prompts, sandbox tracebacks, and assistant role
+        headers are masked with -100 (IGNORE_INDEX)
+      - only model-generated assistant tokens receive GRPO gradients
     """
+    if not turns:
+        return torch.empty((1, 0), dtype=torch.long), torch.empty((1, 0), dtype=torch.long)
+
+    full_messages = list(turns[-1].prompt_messages) + [
+        {"role": "assistant", "content": turns[-1].raw_response}
+    ]
+
     input_ids = []
     labels = []
+    consumed_text = ""
 
-    for turn in turns:
-        # User messages (Initial prompt or Sandbox traceback)
-        for msg in turn.prompt_messages:
-            if msg["role"] == "user":
-                msg_str = tokenizer.apply_chat_template([msg], tokenize=False, add_generation_prompt=False)
-                tokens = tokenizer(msg_str, add_special_tokens=False).input_ids
-                input_ids.extend(tokens)
-                labels.extend([-100] * len(tokens))  # IGNORE_INDEX
+    for i, msg in enumerate(full_messages):
+        if msg["role"] == "assistant":
+            # Prefix up to the start of the assistant's generated text (includes role header)
+            before_gen = tokenizer.apply_chat_template(
+                full_messages[:i], tokenize=False, add_generation_prompt=True
+            )
+            after_gen = tokenizer.apply_chat_template(
+                full_messages[: i + 1], tokenize=False, add_generation_prompt=False
+            )
 
-        # Assistant generation (Gradients ON)
-        msg_str = tokenizer.apply_chat_template(
-            [{"role": "assistant", "content": turn.raw_response}],
-            tokenize=False,
-            add_generation_prompt=False,
-        )
-        tokens = tokenizer(msg_str, add_special_tokens=False).input_ids
-        input_ids.extend(tokens)
-        labels.extend(tokens)  # LEARN FROM THIS
+            # Mask any unconsumed context + assistant role header
+            masked_chunk = before_gen[len(consumed_text) :]
+            if masked_chunk:
+                m_toks = tokenizer(masked_chunk, add_special_tokens=False).input_ids
+                input_ids.extend(m_toks)
+                labels.extend([-100] * len(m_toks))
+
+            # Unmask assistant response tokens
+            gen_chunk = after_gen[len(before_gen) :]
+            if gen_chunk:
+                g_toks = tokenizer(gen_chunk, add_special_tokens=False).input_ids
+                input_ids.extend(g_toks)
+                labels.extend(g_toks)
+
+            consumed_text = after_gen
+        else:
+            # System or user message: mask completely
+            upto_msg = tokenizer.apply_chat_template(
+                full_messages[: i + 1], tokenize=False, add_generation_prompt=False
+            )
+            masked_chunk = upto_msg[len(consumed_text) :]
+            if masked_chunk:
+                m_toks = tokenizer(masked_chunk, add_special_tokens=False).input_ids
+                input_ids.extend(m_toks)
+                labels.extend([-100] * len(m_toks))
+            consumed_text = upto_msg
 
     # Safe truncation to prevent shape mismatch
     input_ids = input_ids[:max_length]
     labels = labels[:max_length]
 
-    return torch.tensor([input_ids]), torch.tensor([labels])
+    return torch.tensor([input_ids], dtype=torch.long), torch.tensor([labels], dtype=torch.long)
 
 
 def parse_args() -> argparse.Namespace:
@@ -204,6 +235,7 @@ def main():
         tokenizer=tokenizer,
         temperature=args.temperature,
         max_new_tokens=args.max_new_tokens,
+        max_input_length=max(1024, args.max_seq_length - args.max_new_tokens),
     )
     mdp = MultiTurnMDP(
         grader=grader,
@@ -229,6 +261,12 @@ def main():
         warmup_steps=warmup_steps,
         use_bf16=use_bf16,
     )
+
+    # Fast-forward LR scheduler when resuming from a checkpoint
+    if start_step > 0 and hasattr(trainer, "scheduler") and trainer.scheduler is not None:
+        for _ in range(start_step):
+            trainer.scheduler.step()
+        print(f"[Scheduler] Fast-forwarded LR scheduler to step {start_step} (LR={trainer.scheduler.get_last_lr()[0]:.2e})")
 
     global_step = 0
     stop_early = False
@@ -258,20 +296,10 @@ def main():
                 f"Phase {current_phase} ({problem['difficulty'].upper()}) | ID: {problem['id']} ---"
             )
 
-            problem_prompt = (
-                "You are an expert Python programmer. You must strictly follow this format:\n"
-                "<think>\n"
-                "Step-by-step reasoning goes here...\n"
-                "</think>\n"
-                "```python\n"
-                "# Final working code goes here\n"
-                "```\n\n"
-                f"Problem: {problem['description']}"
-            )
-
+            # Pass problem directly — MultiTurnMDP.SYSTEM_PROMPT is the single source of truth for formatting
             problem_dict = {
                 "id": problem["id"],
-                "description": problem_prompt,
+                "description": problem["description"],
                 "test_code": problem["test_code"],
             }
 
@@ -309,20 +337,20 @@ def main():
                 input_ids = input_ids.to(model.device)
                 labels = labels.to(model.device)
 
-                # Old logprobs (No grad, Reference Policy)
+                # Reference policy log-probs (pi_ref via disabled LoRA adapters, for KL anchor)
                 with torch.no_grad():
                     with model.disable_adapter():
                         with autocast(device_type="cuda", dtype=compute_dtype):
-                            old_outputs = model(input_ids=input_ids, return_dict=True)
-                            old_logits = old_outputs.logits[:, :-1, :]
-                            old_labels = input_ids[:, 1:]
-                            old_log_probs = (
-                                F.log_softmax(old_logits.float(), dim=-1)
-                                .gather(-1, old_labels.unsqueeze(-1))
+                            ref_outputs = model(input_ids=input_ids, return_dict=True)
+                            ref_logits = ref_outputs.logits[:, :-1, :]
+                            ref_labels = input_ids[:, 1:]
+                            ref_log_probs = (
+                                F.log_softmax(ref_logits.float(), dim=-1)
+                                .gather(-1, ref_labels.unsqueeze(-1))
                                 .squeeze(-1)
                             )
 
-                # New logprobs (With grad)
+                # Current policy log-probs (pi_theta, with gradients)
                 with autocast(device_type="cuda", dtype=compute_dtype):
                     outputs = model(input_ids=input_ids, return_dict=True)
                     logits = outputs.logits[:, :-1, :]
@@ -338,7 +366,8 @@ def main():
                 if loss_mask.sum() == 0:
                     continue
 
-                # PPO Clipped Surrogate + Schulman k3 KL
+                # On-policy GRPO surrogate loss: pi_old = stop_grad(pi_theta)
+                old_log_probs = new_log_probs.detach()
                 log_ratio = (new_log_probs - old_log_probs) * loss_mask
                 ratio = torch.exp(log_ratio)
 
@@ -349,7 +378,10 @@ def main():
                 policy_loss = -torch.min(surr1, surr2)
                 policy_loss = (policy_loss * loss_mask).sum() / loss_mask.sum()
 
-                kl = ((ratio - 1.0 - log_ratio) * loss_mask).sum() / loss_mask.sum()
+                # Unbiased Schulman k3 KL estimator for D_KL(pi_theta || pi_ref) >= 0:
+                # exp(log(pi_ref / pi_theta)) - log(pi_ref / pi_theta) - 1
+                ref_log_ratio = torch.clamp((ref_log_probs - new_log_probs) * loss_mask, min=-20.0, max=20.0)
+                kl = ((torch.exp(ref_log_ratio) - ref_log_ratio - 1.0) * loss_mask).sum() / loss_mask.sum()
                 loss = (policy_loss + trainer.beta_kl * kl) / trainer.group_size
 
                 trainer.scaler.scale(loss).backward()
@@ -358,9 +390,9 @@ def main():
                 total_kl += kl.item()
                 valid_trajs += 1
 
-                del old_outputs, old_logits, old_labels, old_log_probs
-                del outputs, logits, shift_labels, new_log_probs
-                del log_ratio, ratio, adv_tensor, surr1, surr2, policy_loss, kl, loss
+                del ref_outputs, ref_logits, ref_labels, ref_log_probs
+                del outputs, logits, shift_labels, new_log_probs, old_log_probs
+                del log_ratio, ratio, ref_log_ratio, adv_tensor, surr1, surr2, policy_loss, kl, loss
 
             if valid_trajs == 0:
                 continue

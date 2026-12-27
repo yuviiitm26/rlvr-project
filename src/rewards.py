@@ -199,21 +199,18 @@ def format_compliance_reward(response: str) -> float:
         Score ∈ [0.0, 1.0].
     """
     score = 0.0
+    has_think = "<think>" in response and "</think>" in response
+    code_region = response[response.lower().rfind("</think>") + len("</think>"):] if has_think else response
 
-    # Check for properly delimited code blocks
-    if "```python" in response:
-        # Verify the block is actually closed
-        after_open = response[response.index("```python") + 10 :]
+    # Check for properly delimited code blocks AFTER </think>
+    if "```python" in code_region:
+        after_open = code_region[code_region.index("```python") + 9 :]
         if "```" in after_open:
             score += 0.5
 
-    # Check for reasoning tags
-    if "<think>" in response and "</think>" in response:
-        # Verify think block appears before code (reasoning first)
-        think_pos = response.index("<think>")
-        code_pos = response.find("```python")
-        if code_pos == -1 or think_pos < code_pos:
-            score += 0.5
+    # Check for reasoning tags appearing before the final code block
+    if has_think:
+        score += 0.5
 
     return score
 
@@ -245,9 +242,12 @@ def composite_reward(
     total_reward = 0.0
 
     # 1. Formatting Reward (+0.2 max)
-    if "<think>" in response and "</think>" in response:
+    has_think = "<think>" in response and "</think>" in response
+    if has_think:
         total_reward += 0.1
-    if "```python" in response and response.count("```") >= 2:
+    # Check for a closed ```python block AFTER </think> (if </think> exists)
+    code_region = response[response.lower().rfind("</think>") + len("</think>"):] if has_think else response
+    if "```python" in code_region and code_region.count("```") >= 2:
         total_reward += 0.1
 
     # 2. Syntax Reward (+0.3 max)
@@ -267,14 +267,15 @@ def composite_reward(
     if total_tests > 0:
         logic_score = (passed_tests / total_tests) * 1.0
         
-        # --- Coverage Reward Scaling ---
+        # --- Coverage Reward Scaling (bounded) ---
+        # Mildly rewards tight dead-code-free solutions (0.85x to 1.0x) without
+        # harshly punishing defensive edge-case guards not exercised by MBPP tests.
         cov_hit = getattr(exec_result, "coverage_hit", 0)
         cov_total = getattr(exec_result, "coverage_total", 0)
-        
-        # If the code passed tests but has dead code, penalize logic score
+
         if cov_total > 0 and passed_tests == total_tests:
             cov_ratio = min(cov_hit / cov_total, 1.0)
-            logic_score = logic_score * cov_ratio
+            logic_score = logic_score * (0.85 + 0.15 * cov_ratio)
             
         # Discount logic score by turn to penalize multi-turn thrashing
         if current_discount is None:

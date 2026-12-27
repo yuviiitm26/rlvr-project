@@ -142,7 +142,7 @@ class PythonJailGrader:
         workspace: str = "/tmp/ai_workspace",
         user: str = "sandboxuser",
         timeout: float = 5.0,
-        max_memory_mb: int = 512,
+        max_memory_mb: int = 1024,
         max_cpu_seconds: int = 6,
         max_file_size_mb: int = 5,
         max_output_bytes: int = 10_000,
@@ -261,55 +261,73 @@ class PythonJailGrader:
 
     def _build_script(self, code: str, test_code: str, sv_test_code: str = "") -> str:
         """Combine solution code and test assertions into a single executable, wrapped for partial credit."""
-        
-        def wrap_tests(tests_str, passed_var, total_var):
-            lines = tests_str.strip().split('\n')
+
+        def wrap_tests(tests_str, passed_var, total_var, record_err=False):
+            lines = tests_str.strip().split("\n")
             wrapped = []
             for line in lines:
-                if line.strip():
-                    wrapped.append('try:')
-                    wrapped.append(f'    {line}')
-                    wrapped.append(f'    {passed_var} += 1')
-                    wrapped.append('except AssertionError:')
-                    wrapped.append('    pass')
-                    wrapped.append('except Exception as e:')
-                    wrapped.append('    pass')
-                    wrapped.append(f'{total_var} += 1')
-            return '\n'.join(wrapped)
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                escaped = repr(stripped)
+                wrapped.append("try:")
+                wrapped.append(f"    {stripped}")
+                wrapped.append(f"    {passed_var} += 1")
+                wrapped.append("except AssertionError as _e:")
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append(f"        _rlvr_first_err = 'AssertionError on test ' + {escaped} + ': ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append("except Exception as _e:")
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append(f"        _rlvr_first_err = type(_e).__name__ + ' on test ' + {escaped} + ': ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append(f"{total_var} += 1")
+            return "\n".join(wrapped)
 
         header_lines = [
             "# -*- coding: utf-8 -*-",
-            "import sys",
+            "import sys, traceback as _rlvr_tb",
             "_rlvr_exec = set()",
             "def _rlvr_trace(frame, event, arg):",
             "    if event == 'line' and frame.f_code.co_filename == __file__:",
             "        _rlvr_exec.add(frame.f_lineno)",
             "    return _rlvr_trace",
             "sys.settrace(_rlvr_trace)",
-            "# === AI-GENERATED SOLUTION ==="
+            "# === AI-GENERATED SOLUTION ===",
         ]
+        self._header_line_count = len(header_lines)
         start_line = len(header_lines) + 1
-        ai_lines = code.strip().split('\n')
+        ai_lines = code.strip().split("\n")
         end_line = start_line + len(ai_lines) - 1
 
-        wrapped_lines = []
-        wrapped_lines.append('_rlvr_passed = 0')
-        wrapped_lines.append('_rlvr_total = 0')
-        wrapped_lines.append('_sv_passed = 0')
-        wrapped_lines.append('_sv_total = 0')
-        
+        wrapped_lines = [
+            "_rlvr_passed = 0",
+            "_rlvr_total = 0",
+            "_sv_passed = 0",
+            "_sv_total = 0",
+            "_rlvr_first_err = None",
+        ]
+
         if sv_test_code:
-            wrapped_lines.append(wrap_tests(sv_test_code, '_sv_passed', '_sv_total'))
-            
+            wrapped_lines.append(wrap_tests(sv_test_code, "_sv_passed", "_sv_total", record_err=False))
+
         if test_code:
-            wrapped_lines.append(wrap_tests(test_code, '_rlvr_passed', '_rlvr_total'))
-                
-        wrapped_lines.append(f'__cov_hit = len([l for l in _rlvr_exec if {start_line} <= l <= {end_line}])')
+            wrapped_lines.append(wrap_tests(test_code, "_rlvr_passed", "_rlvr_total", record_err=True))
+
+        wrapped_lines.append("sys.settrace(None)")
+        wrapped_lines.append(f"__cov_hit = len([l for l in _rlvr_exec if {start_line} <= l <= {end_line}])")
         wrapped_lines.append('print(f"__RLVR_SCORE__:{_rlvr_passed}/{_rlvr_total}:{_sv_passed}/{_sv_total}")')
         wrapped_lines.append('print(f"__RLVR_COV__:{__cov_hit}")')
-        wrapped_lines.append('if _rlvr_passed < _rlvr_total: sys.exit(1)')
-        wrapped_test_code = '\n'.join(wrapped_lines)
-        
+        wrapped_lines.append("if _rlvr_passed < _rlvr_total:")
+        wrapped_lines.append("    if _rlvr_first_err:")
+        wrapped_lines.append("        sys.stderr.write(_rlvr_first_err)")
+        wrapped_lines.append("    sys.exit(1)")
+        wrapped_test_code = "\n".join(wrapped_lines)
+
         return (
             "\n".join(header_lines) + "\n" +
             f"{code.strip()}\n\n" +
@@ -400,7 +418,14 @@ class PythonJailGrader:
         import ast
         try:
             tree = ast.parse(raw_code)
-            coverage_total = len(set(node.lineno for node in ast.walk(tree) if hasattr(node, "lineno")))
+            exec_lines = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.stmt):
+                    # Exclude standalone string docstrings from executable coverage lines
+                    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        continue
+                    exec_lines.add(node.lineno)
+            coverage_total = len(exec_lines)
         except Exception:
             coverage_total = 0
             
@@ -433,11 +458,7 @@ class PythonJailGrader:
                 # If there are multiple, the deepest one in the user's code is usually the best indicator of failure line.
                 # However, if it's an AssertionError in the tests, it will be the test line.
                 # For safety, we take the *first* match that is within the raw_code boundary, or just the last match overall.
-                # The header is 2 lines:
-                # 1: # -*- coding: utf-8 -*-
-                # 2: # === AI-GENERATED SOLUTION ===
-                # 3: def ...
-                header_offset = 2
+                header_offset = getattr(self, "_header_line_count", 9)
                 for m in reversed(matches):
                     lineno = int(m) - header_offset
                     if 1 <= lineno <= total_lines:
@@ -491,10 +512,12 @@ class PythonJailGrader:
             return "Timeout"
         if "MemoryError" in stderr:
             return "OOM_Exception"
-        if "MemoryError" in stderr or return_code == -9:
+        if return_code == -9:
             return "OOM_Killed"
         if "AssertionError" in stderr:
             return "Assertion_Failure"
+        if "IndentationError" in stderr:
+            return "Indentation_Error"
         if "SyntaxError" in stderr:
             return "Syntax_Error"
         if "NameError" in stderr:

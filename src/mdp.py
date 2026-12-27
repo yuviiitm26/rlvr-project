@@ -411,28 +411,40 @@ class MultiTurnMDP:
 
     def _extract_code(self, response: str) -> str:
         """
-        Extract Python code from the model's response.
+        Extract Python solution code from the model's response.
+
+        Strips <think>...</think> first so self-verification assertion blocks
+        inside <think> are never mistaken for the final solution.
 
         Extraction priority:
-          1. ```python ... ``` blocks (strongest signal)
-          2. ``` ... ``` generic code blocks
-          3. Raw text with <think> tags stripped (fallback)
+          1. Closed ```python ... ``` blocks after </think>
+          2. Unclosed trailing ```python block (in case of max_new_tokens cutoff)
+          3. Generic ``` ... ``` blocks after </think>
+          4. Raw text with <think> tags stripped (fallback)
         """
-        # Priority 1: Explicit Python code blocks
+        # Strip completed <think>...</think> blocks before looking for solution code
+        stripped = re.sub(r"<think>.*?</think>", "", response, flags=re.DOTALL | re.IGNORECASE).strip()
+        search_text = stripped if stripped else response
+
+        # Priority 1: Explicit closed Python code blocks
         pattern = r"```python\s*\n(.*?)```"
-        matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
+        matches = re.findall(pattern, search_text, re.DOTALL | re.IGNORECASE)
         if matches:
             return matches[-1].strip()
 
-        # Priority 2: Generic code blocks
+        # Priority 2: Unclosed trailing ```python block (e.g. token limit cutoff)
+        unclosed = re.search(r"```python\s*\n(.*)", search_text, re.DOTALL | re.IGNORECASE)
+        if unclosed:
+            return unclosed.group(1).strip()
+
+        # Priority 3: Generic closed code blocks
         pattern = r"```\s*\n(.*?)```"
-        matches = re.findall(pattern, response, re.DOTALL)
+        matches = re.findall(pattern, search_text, re.DOTALL)
         if matches:
             return matches[-1].strip()
 
-        # Priority 3: Strip think tags, use raw text
-        think_stripped = re.sub(r'<think>.*?</think>', '', response, flags=re.DOTALL)
-        return think_stripped.strip()
+        # Priority 4: Raw text with <think> stripped
+        return stripped
 
     # ────────────────────────────────────────────────────────────────
     # Internal: Reward Computation

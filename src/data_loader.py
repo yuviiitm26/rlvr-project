@@ -168,6 +168,7 @@ class CurriculumScheduler:
         """
         self.phase1_end = phase1_end
         self.phase2_end = phase2_end
+        self.seed = seed
         self.rng = random.Random(seed)
         
         # Partition problems by difficulty
@@ -213,35 +214,39 @@ class CurriculumScheduler:
     
     def get_epoch_problems(self, epoch: int, step_offset: int, total_steps_per_epoch: int) -> List[Dict]:
         """
-        Returns a full epoch's worth of problems, ordered by curriculum phase.
-        
-        For each step in the epoch, we pick a problem from the appropriate
-        difficulty pool. This ensures smooth transitions between phases
-        even within a single epoch.
-        
-        Args:
-            epoch:                Current epoch number (0-indexed).
-            step_offset:          Global step at the start of this epoch.
-            total_steps_per_epoch: How many steps this epoch will run.
-            
-        Returns:
-            Ordered list of problems for the epoch.
+        Returns a full epoch's worth of problems, ordered by curriculum phase,
+        sampling WITHOUT replacement inside each phase pool so problems aren't
+        randomly repeated while others are skipped.
         """
         epoch_problems = []
-        
+        epoch_rng = random.Random(self.seed + epoch)
+        phase_queues: Dict[int, List[Dict]] = {}
+        seen_ids = set()
+
+        def _next_from_phase(phase: int) -> Dict:
+            if phase not in phase_queues or not phase_queues[phase]:
+                if phase == 1:
+                    candidates = list(self.easy)
+                elif phase == 2:
+                    candidates = list(self.easy) + list(self.medium)
+                else:
+                    candidates = list(self.easy) + list(self.medium) + list(self.hard)
+                if not candidates:
+                    candidates = list(self.easy) + list(self.medium) + list(self.hard)
+                # Prefer problems not yet used in this epoch
+                unseen = [p for p in candidates if p["id"] not in seen_ids]
+                pool = unseen if unseen else candidates
+                epoch_rng.shuffle(pool)
+                phase_queues[phase] = pool
+            return phase_queues[phase].pop()
+
         for local_step in range(total_steps_per_epoch):
             global_step = step_offset + local_step + 1
-            pool = self.get_problem_pool(global_step)
-            
-            if not pool:
-                # Fallback: use all problems if a phase pool is empty
-                pool = list(self.easy) + list(self.medium) + list(self.hard)
-                self.rng.shuffle(pool)
-            
-            # Cycle through the pool (modular indexing)
-            problem = pool[local_step % len(pool)]
+            phase = self.get_current_phase(global_step)
+            problem = _next_from_phase(phase)
+            seen_ids.add(problem["id"])
             epoch_problems.append(problem)
-        
+
         return epoch_problems
 
 
@@ -277,8 +282,9 @@ def get_mbpp_80_20() -> Tuple[List[Dict], List[Dict]]:
     eval_dataset = full_dataset.select(range(min(374, len(full_dataset)), len(full_dataset)))
     
     def format_problem(row) -> Dict:
-        # Combine the assertions into an executable test script
-        test_code = "\n".join(row["test_list"]) + "\nprint('All tests passed!')"
+        # Combine only real assertions into the test script (no trailing print
+        # statement, which wrap_tests would otherwise count as a free passing test).
+        test_code = "\n".join(row["test_list"])
 
         # Extract the expected function signature(s) so valid solutions don't
         # fail assertions due to guessing the wrong function name or arg order.

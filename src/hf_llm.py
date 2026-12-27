@@ -24,13 +24,15 @@ class HuggingFaceLLM:
         tokenizer: PreTrainedTokenizer,
         max_new_tokens: int = 512,
         temperature: float = 0.9,
-        top_p: float = 0.95
+        top_p: float = 0.95,
+        max_input_length: int = 3072,
     ):
         self.model = model
         self.tokenizer = tokenizer
         self.max_new_tokens = max_new_tokens
         self.temperature = temperature
         self.top_p = top_p
+        self.max_input_length = max_input_length
         self.gen_lock = threading.Lock()
         
         # Ensure we're in inference mode for MDP generation
@@ -64,7 +66,7 @@ class HuggingFaceLLM:
             prompt, 
             return_tensors="pt",
             truncation=True,
-            max_length=2048
+            max_length=self.max_input_length
         ).to(self.model.device)
         
         do_sample = self.temperature > 0.0
