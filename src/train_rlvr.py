@@ -108,7 +108,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--benchmark",
         type=str,
         default="mbpp",
-        choices=["mbpp", "humaneval", "jsonl"],
+        choices=["mbpp", "humaneval", "apps", "jsonl"],
         help="Training benchmark dataset (default: mbpp).",
     )
     parser.add_argument(
@@ -412,7 +412,8 @@ def main():
             problem_dict = {
                 "id": problem["id"],
                 "description": problem["description"],
-                "test_code": problem["test_code"],
+                "test_code": problem.get("test_code", ""),
+                "io_tests": problem.get("io_tests"),
             }
 
             model.eval()

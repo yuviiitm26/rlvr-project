@@ -376,7 +376,10 @@ class MultiTurnMDP:
         # Extract Self-Verification Tests & Grade
         extracted_sv_tests = self._extract_self_tests(raw_response)
         exec_result = self.grader.grade(
-            extracted_code, problem["test_code"], extracted_sv_tests
+            extracted_code,
+            problem.get("test_code", ""),
+            extracted_sv_tests,
+            io_tests=problem.get("io_tests"),
         )
 
         # Compute reward

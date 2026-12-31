@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rlvr-framework"
-version = "0.1.0"
+version = "0.3.0"
 description = "Multi-Turn RLVR (GRPO) post-training framework for coding LLMs with POSIX sandboxing and 8-tier verifiable rewards."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -46,6 +46,9 @@ tracking = [
     "wandb>=0.17.0",
     "tensorboard>=2.16.0",
 ]
+demo = [
+    "gradio>=4.0.0",
+]
 dev = [
     "pytest>=8.0.0",
 ]
@@ -53,6 +56,9 @@ dev = [
 [project.scripts]
 rlvr-train = "train_rlvr:main"
 rlvr-eval = "eval_rlvr:main"
+rlvr-export = "export_model:main"
+rlvr-compare = "compare_evals:main"
+rlvr-demo = "demo_app:main"
 
 [project.urls]
 Homepage = "https://github.com/yuviiitm26/rlvr-project"
@@ -62,9 +68,12 @@ Repository = "https://github.com/yuviiitm26/rlvr-project"
 [tool.setuptools]
 package-dir = { "" = "src" }
 py-modules = [
+    "compare_evals",
     "config_loader",
     "data_loader",
+    "demo_app",
     "eval_rlvr",
+    "export_model",
     "fused_rmsnorm",
     "grpo_trainer",
     "hf_llm",

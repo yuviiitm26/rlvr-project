@@ -380,6 +380,98 @@ def get_humaneval(train_split_ratio: float = 0.0) -> Tuple[List[Dict], List[Dict
     return train_p, eval_p
 
 
+def format_apps_problem(row: Dict, max_io_tests: int = 10) -> Optional[Dict]:
+    """
+    Format a single `codeparrot/apps` competitive programming row into our
+    standard problem dictionary (supports both stdin/stdout and call-based tests).
+    Returns None if the row has no parseable test cases.
+    """
+    raw_io = row.get("input_output")
+    if not raw_io:
+        return None
+    try:
+        io_data = json.loads(raw_io) if isinstance(raw_io, str) else raw_io
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+    inputs = io_data.get("inputs") or []
+    outputs = io_data.get("outputs") or []
+    if not inputs or not outputs:
+        return None
+
+    diff_map = {
+        "introductory": "easy",
+        "interview": "medium",
+        "competition": "hard",
+    }
+    difficulty = diff_map.get(str(row.get("difficulty", "interview")).lower(), "medium")
+    question = str(row.get("question", "")).strip()
+    pid = f"apps_{row.get('problem_id', 'unknown')}"
+    fn_name = io_data.get("fn_name")
+
+    if fn_name:
+        test_lines = []
+        for inp, out in zip(inputs[:max_io_tests], outputs[:max_io_tests]):
+            if isinstance(inp, list):
+                args_str = ", ".join(repr(a) for a in inp)
+                test_lines.append(f"assert {fn_name}({args_str}) == {repr(out)}")
+            else:
+                test_lines.append(f"assert {fn_name}({repr(inp)}) == {repr(out)}")
+        desc = f"{question}\n\nImplement the function `{fn_name}`."
+        return {
+            "id": pid,
+            "description": desc,
+            "test_code": "\n".join(test_lines),
+            "test_list": test_lines,
+            "difficulty": difficulty,
+            "benchmark": "apps",
+        }
+
+    io_tests = [
+        {"input": str(inp), "output": str(out)}
+        for inp, out in zip(inputs[:max_io_tests], outputs[:max_io_tests])
+    ]
+    desc = (
+        f"{question}\n\n"
+        "Write a complete standalone Python program that reads from standard input "
+        "(`sys.stdin` / `input()`) and prints the exact answer to standard output."
+    )
+    return {
+        "id": pid,
+        "description": desc,
+        "test_code": "",
+        "io_tests": io_tests,
+        "test_list": [],
+        "difficulty": difficulty,
+        "benchmark": "apps",
+    }
+
+
+def get_apps(
+    train_ratio: float = 0.8,
+    max_problems: Optional[int] = None,
+) -> Tuple[List[Dict], List[Dict]]:
+    """
+    Load the APPS competitive programming benchmark (`codeparrot/apps`) from
+    HuggingFace. Maps introductory -> easy, interview -> medium, competition -> hard.
+    """
+    print("[Data Loader] Loading APPS ('codeparrot/apps') from HuggingFace...")
+    ds = load_dataset("codeparrot/apps", split="train", trust_remote_code=False)
+    problems: List[Dict] = []
+    for row in ds:
+        formatted = format_apps_problem(row)
+        if formatted is not None:
+            problems.append(formatted)
+            if max_problems is not None and len(problems) >= max_problems:
+                break
+
+    if len(problems) <= 1 or train_ratio <= 0.0:
+        return [], problems
+    split_idx = max(1, min(len(problems) - 1, int(len(problems) * train_ratio)))
+    print(f"[Data Loader] Loaded APPS: {split_idx} Train / {len(problems) - split_idx} Eval problems.")
+    return problems[:split_idx], problems[split_idx:]
+
+
 def get_jsonl_dataset(jsonl_path: str, train_ratio: float = 0.8) -> Tuple[List[Dict], List[Dict]]:
     """
     Loads a custom JSONL coding benchmark.
@@ -387,7 +479,7 @@ def get_jsonl_dataset(jsonl_path: str, train_ratio: float = 0.8) -> Tuple[List[D
     Each JSON line should contain:
       - `id` (optional, auto-numbered if missing)
       - `description` or `prompt` (problem statement)
-      - `test_code` (string) OR `test_list` (list of assert strings)
+      - `test_code` (string) OR `test_list` (list of assert strings) OR `io_tests` (list of {input, output})
       - `difficulty` (optional: 'easy' | 'medium' | 'hard', defaults to 'medium')
     """
     path = Path(jsonl_path)
@@ -405,20 +497,22 @@ def get_jsonl_dataset(jsonl_path: str, train_ratio: float = 0.8) -> Tuple[List[D
             if not desc:
                 raise ValueError(f"Row {idx} in {jsonl_path} missing 'description' or 'prompt'.")
             test_list = row.get("test_list")
+            io_tests = row.get("io_tests")
             test_code = row.get("test_code") or ("\n".join(test_list) if test_list else "")
-            if not test_code:
-                raise ValueError(f"Row {idx} in {jsonl_path} missing 'test_code' or 'test_list'.")
+            if not test_code and not io_tests:
+                raise ValueError(f"Row {idx} in {jsonl_path} missing 'test_code', 'test_list', or 'io_tests'.")
 
-            problems.append(
-                {
-                    "id": str(row.get("id", f"custom_{idx}")),
-                    "description": desc,
-                    "test_code": test_code,
-                    "test_list": test_list or [test_code],
-                    "difficulty": str(row.get("difficulty", "medium")).lower(),
-                    "benchmark": "jsonl",
-                }
-            )
+            entry = {
+                "id": str(row.get("id", f"custom_{idx}")),
+                "description": desc,
+                "test_code": test_code,
+                "test_list": test_list or ([test_code] if test_code else []),
+                "difficulty": str(row.get("difficulty", "medium")).lower(),
+                "benchmark": "jsonl",
+            }
+            if io_tests:
+                entry["io_tests"] = io_tests
+            problems.append(entry)
 
     if len(problems) <= 1 or train_ratio <= 0.0:
         return [], problems
@@ -435,12 +529,14 @@ def load_benchmark(
     dataset_path: Optional[str] = None,
     train_ratio: float = 0.8,
 ) -> Tuple[List[Dict], List[Dict]]:
-    """Unified benchmark dispatcher supporting 'mbpp', 'humaneval', 'both', and 'jsonl'."""
+    """Unified benchmark dispatcher supporting 'mbpp', 'humaneval', 'apps', 'both', and 'jsonl'."""
     bench = benchmark.lower().strip()
     if bench == "mbpp":
         return get_mbpp_80_20()
     if bench == "humaneval":
         return get_humaneval(train_split_ratio=0.0 if train_ratio <= 0.0 else train_ratio)
+    if bench == "apps":
+        return get_apps(train_ratio=train_ratio)
     if bench == "both":
         mbpp_train, mbpp_eval = get_mbpp_80_20()
         _, he_eval = get_humaneval(train_split_ratio=0.0)
@@ -449,4 +545,4 @@ def load_benchmark(
         if not dataset_path:
             raise ValueError("--dataset_path is required when --benchmark=jsonl.")
         return get_jsonl_dataset(dataset_path, train_ratio=train_ratio)
-    raise ValueError(f"Unsupported benchmark '{benchmark}'. Choose from: mbpp, humaneval, both, jsonl.")
+    raise ValueError(f"Unsupported benchmark '{benchmark}'. Choose from: mbpp, humaneval, apps, both, jsonl.")

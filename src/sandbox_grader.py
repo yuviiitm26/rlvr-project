@@ -35,7 +35,7 @@ import time
 import uuid
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 # POSIX-only imports (Linux/macOS)
 try:
@@ -234,13 +234,20 @@ class PythonJailGrader:
     # Public API (compatible with SubprocessGrader)
     # ────────────────────────────────────────────────────────────────
 
-    def grade(self, code: str, test_code: str, sv_test_code: str = "") -> ExecutionResult:
+    def grade(
+        self,
+        code: str,
+        test_code: str = "",
+        sv_test_code: str = "",
+        io_tests: Optional[List[dict]] = None,
+    ) -> ExecutionResult:
         """
-        Execute `code` + `test_code` in the sandbox and return structured result.
+        Execute `code` + `test_code` (or `io_tests` for stdin/stdout competitive
+        programming benchmarks like APPS/LiveCodeBench) in the sandbox.
+        """
+        if io_tests:
+            return self.grade_stdio(code, io_tests)
 
-        This is the main interface consumed by the MDP loop.
-        API-compatible with SubprocessGrader.grade().
-        """
         full_script = self._build_script(code, test_code, sv_test_code)
         script_path = self._write_temp_script(full_script)
 
@@ -254,6 +261,131 @@ class PythonJailGrader:
                 pass
 
         return result
+
+    def grade_stdio(self, code: str, io_tests: List[dict]) -> ExecutionResult:
+        """
+        Grade a stdin/stdout Python program against a list of
+        `{"input": str, "output": str}` test cases (APPS / LiveCodeBench style).
+        """
+        script = "# -*- coding: utf-8 -*-\n" + code.strip() + "\n"
+        script_path = self._write_temp_script(script)
+
+        cmd = [sys.executable, "-u", str(script_path)]
+        env = {
+            "PATH": "/usr/bin:/usr/local/bin",
+            "HOME": str(self.workspace),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONHASHSEED": "0",
+        }
+        if not self.use_sandbox:
+            env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
+            for win_var in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+                if win_var in os.environ:
+                    env[win_var] = os.environ[win_var]
+
+        preexec = self._make_preexec_fn() if self.use_sandbox else None
+
+        tests_passed = 0
+        total_tests = len(io_tests)
+        total_elapsed = 0.0
+        first_err_type = "None"
+        first_feedback = ""
+        first_stderr = ""
+        timed_out_any = False
+
+        def _norm(s: str) -> str:
+            return "\n".join(ln.rstrip() for ln in s.strip().splitlines())
+
+        try:
+            for idx, tc in enumerate(io_tests, start=1):
+                stdin_data = str(tc.get("input", ""))
+                expected = _norm(str(tc.get("output", "")))
+                start = time.monotonic()
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        input=stdin_data,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.timeout,
+                        cwd=str(self.workspace),
+                        env=env,
+                        preexec_fn=preexec,
+                    )
+                    total_elapsed += time.monotonic() - start
+                except subprocess.TimeoutExpired:
+                    total_elapsed += self.timeout
+                    timed_out_any = True
+                    if first_err_type == "None":
+                        first_err_type = "Timeout"
+                        first_feedback = (
+                            f"[FAIL] Timeout on IO test #{idx} (exceeded {self.timeout}s). "
+                            f"Input preview: {stdin_data[:120]!r}"
+                        )
+                    continue
+
+                if proc.returncode != 0:
+                    stderr_trunc = proc.stderr[:self.max_output_bytes]
+                    if first_err_type == "None":
+                        first_stderr = stderr_trunc
+                        if "SyntaxError" in stderr_trunc:
+                            first_err_type = "Syntax_Error"
+                        elif "IndentationError" in stderr_trunc:
+                            first_err_type = "Indentation_Error"
+                        elif "NameError" in stderr_trunc:
+                            first_err_type = "Name_Error"
+                        elif "TypeError" in stderr_trunc:
+                            first_err_type = "Type_Error"
+                        else:
+                            first_err_type = "Runtime_Error"
+                        first_feedback = (
+                            f"[FAIL] {first_err_type} on IO test #{idx}:\n"
+                            f"{stderr_trunc.strip()}"
+                        )
+                    continue
+
+                actual = _norm(proc.stdout[:self.max_output_bytes])
+                if actual == expected:
+                    tests_passed += 1
+                elif first_err_type == "None":
+                    first_err_type = "Assertion_Failure"
+                    first_feedback = (
+                        f"[FAIL] Wrong Output on IO test #{idx}:\n"
+                        f"  Input:    {stdin_data[:160]!r}\n"
+                        f"  Expected: {expected[:160]!r}\n"
+                        f"  Got:      {actual[:160]!r}"
+                    )
+        finally:
+            try:
+                script_path.unlink()
+            except OSError:
+                pass
+
+        passed = (tests_passed == total_tests) and (total_tests > 0)
+        feedback = (
+            f"[PASS] All {total_tests} IO tests passed in {total_elapsed:.3f}s."
+            if passed
+            else (first_feedback or f"[FAIL] Passed {tests_passed}/{total_tests} IO tests.")
+        )
+
+        return ExecutionResult(
+            stdout="",
+            stderr=first_stderr,
+            return_code=0 if passed else 1,
+            timed_out=timed_out_any,
+            elapsed_seconds=round(total_elapsed, 4),
+            passed=passed,
+            reward=1.0 if passed else 0.0,
+            formatted_feedback=feedback,
+            error_type="None" if passed else first_err_type,
+            raw_code=code,
+            error_line=-1,
+            tests_passed=tests_passed,
+            total_tests=total_tests,
+            coverage_hit=0,
+            coverage_total=0,
+        )
 
     # ────────────────────────────────────────────────────────────────
     # Internal: Script Construction

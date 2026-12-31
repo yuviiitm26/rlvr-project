@@ -39,9 +39,13 @@ An end-to-end post-training framework for teaching coding LLMs to reason, write 
   8. **AST Cyclomatic Complexity (-0.3 to +0.2)** — Rewards flat, readable Python (`complexity <= 3`: +0.2) and penalizes deeply nested branching/loops (`>10`: -0.3).
 * **Hardened POSIX Sandbox ([`src/sandbox_grader.py`](src/sandbox_grader.py))**: Executes untrusted LLM code using `preexec_fn` privilege dropping (`os.setuid`, `os.setgid`, `os.setgroups([])`), kernel resource limits (`RLIMIT_AS=1024MB`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_NPROC=0`), minimal environment isolation, wall-clock timeouts, output truncation, and exact first-failure assertion/exception traceback reporting while still scoring all tests for partial credit.
 * **YAML Experiment Configs & Configurable 8-Tier Rewards ([`configs/`](configs/), [`src/config_loader.py`](src/config_loader.py))**: Launch reproducible presets (`configs/qwen7b_l4.yaml`, `configs/qwen7b_a100.yaml`, `configs/qwen1.5b_t4.yaml`) via `--config`, override any field via CLI flags, and tune all 8 reward tier weights (or switch to `binary_only: true`) directly in YAML.
-* **Pluggable Benchmarks ([`src/data_loader.py`](src/data_loader.py))**: Train or evaluate seamlessly on `--benchmark mbpp`, `--benchmark humaneval`, `--benchmark both` (eval), or your own custom `--benchmark jsonl --dataset_path my_problems.jsonl`. Extracts leak-free `def`/`class` AST signatures and samples **without replacement** across 3 curriculum phases.
+* **Pluggable Benchmarks & Competitive `stdio` Grading ([`src/data_loader.py`](src/data_loader.py), [`src/sandbox_grader.py`](src/sandbox_grader.py))**: Train or evaluate seamlessly on `--benchmark mbpp`, `--benchmark humaneval`, `--benchmark apps` (`codeparrot/apps` with `stdin`/`stdout` `grade_stdio()` support), `--benchmark both`, or your own custom `--benchmark jsonl --dataset_path my_problems.jsonl` (supporting both unit assertions and `io_tests`).
 * **Batched Turn-1 Rollouts ([`src/hf_llm.py`](src/hf_llm.py), [`src/mdp.py`](src/mdp.py))**: Generates all `G` Turn-1 completions in a single left-padded batched forward pass (`generate_batch`), retrying only failed trajectories on Turns 2–3 (disable with `--no_batch_rollouts`).
-* **Structured Telemetry ([`src/telemetry.py`](src/telemetry.py))**: Always writes zero-dependency `metrics.jsonl` to `--output_dir`, with optional `--wandb` and `--tensorboard` streaming.
+* **Structured Telemetry, Export, Diff & Demo CLIs**:
+  * `rlvr-train` / `rlvr-eval` + zero-dependency `metrics.jsonl`, optional `--wandb` and `--tensorboard` ([`src/telemetry.py`](src/telemetry.py)).
+  * `rlvr-export` ([`src/export_model.py`](src/export_model.py)): Export LoRA, merged 16-bit/4-bit, or GGUF weights to local disk or Hugging Face Hub with auto-generated Model Cards.
+  * `rlvr-compare` ([`src/compare_evals.py`](src/compare_evals.py)): Paired Base vs. RLVR comparison with Fail→Pass / Pass→Fail problem diffs, McNemar's $\chi^2$, Markdown tables, and charts.
+  * `rlvr-demo` ([`src/demo_app.py`](src/demo_app.py)): Interactive Gradio multi-turn self-correction playground (supports zero-GPU `--mock` mode) & telemetry inspector.
 
 ---
 
@@ -87,7 +91,10 @@ rlvr-project/
 ├── src/
 │   ├── train_rlvr.py        # Multi-turn GRPO loop, YAML config, BF16/FP16, grad accum & telemetry
 │   ├── grpo_trainer.py      # Optimizer, GradScaler, LR scheduler & KL controller
-│   ├── eval_rlvr.py         # Pluggable benchmark eval (MBPP, HumanEval, JSONL)
+│   ├── eval_rlvr.py         # Pluggable benchmark eval (MBPP, HumanEval, APPS, JSONL)
+│   ├── export_model.py      # Checkpoint export (LoRA/merged/GGUF) & auto HF Model Card CLI
+│   ├── compare_evals.py     # Paired eval comparator (McNemar's chi2, diffs, Markdown & PNG)
+│   ├── demo_app.py          # Interactive Gradio multi-turn playground & telemetry inspector
 │   ├── mdp.py               # Multi-turn MDP orchestrator, batched Turn-1 rollouts & <think>-safe extractor
 │   ├── sandbox_grader.py    # POSIX sandbox + real tracebacks + sys.settrace coverage
 │   ├── rewards.py           # Configurable 8-tier scorecard, HeuristicPRM, noise-aware DAPO, damped GRPO
@@ -140,9 +147,13 @@ rlvr-eval --benchmark mbpp --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4b
 # 2. Multi-Turn GRPO training using a YAML preset (CLI flags override YAML; optional --wandb / --tensorboard)
 rlvr-train --config configs/qwen7b_l4.yaml --output_dir ./runs/l4_exp --wandb 2>&1 | tee training_logs.txt
 
-# 3. Post-training evaluation (MBPP + HumanEval) & telemetry chart
+# 3. Post-training evaluation (MBPP + HumanEval), paired diff & Model Card export
 rlvr-eval --benchmark both --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path ./runs/l4_exp/grpo_saved_lora --output_json eval_rlvr.json
-python tools/plot_metrics.py --log_file training_logs.txt --output docs/training_metrics.png
+rlvr-compare --before eval_base.json --after eval_rlvr.json --output_md comparison.md --output_png docs/eval_compare.png
+rlvr-export --lora_path ./runs/l4_exp/grpo_saved_lora --output_dir ./export_hf --eval_before eval_base.json --eval_after eval_rlvr.json
+
+# 4. Launch interactive Gradio playground (add --mock for zero-GPU demo on a laptop)
+rlvr-demo --mock
 ```
 
 ---
@@ -157,4 +168,5 @@ Released under the [Apache 2.0 License](LICENSE). Contributions are welcome — 
 - [x] **Core GRPO Math & Stability**: Exact prefix-diff `-100` masking, on-policy PPO + Schulman k3 KL, noise-aware DAPO, `std_floor` damping, and 4-prompt gradient accumulation.
 - [x] **Scale to 7B on Colab Pro (L4 / BF16)**: Completed full 200-step GRPO run + Before/After held-out evaluation on `Qwen2.5-Coder-7B-Instruct`.
 - [x] **YAML Configs, Pluggable Benchmarks & Batched Rollouts**: Added `configs/*.yaml` presets, configurable 8-tier reward weights, HumanEval & JSONL dataset loaders, left-padded batched Turn-1 rollouts, and `metrics.jsonl` / W&B / TensorBoard telemetry.
-- [ ] **Unsaturated Competition Benchmarks (LiveCodeBench / CodeContests)**: Scale 7B training to 500–2,000+ optimizer updates on harder, unsaturated coding benchmarks.
+- [x] **Competitive `stdio` Grading, APPS Benchmark & Ecosystem CLIs**: Added `PythonJailGrader.grade_stdio()`, `--benchmark apps`, `rlvr-export`, `rlvr-compare`, `rlvr-demo`, `CITATION.cff`, and `CHANGELOG.md`.
+- [ ] **Large-Scale Competition Training Run**: Scale 7B/14B training to 500–2,000+ optimizer updates on APPS / LiveCodeBench on A100/H100 compute.
