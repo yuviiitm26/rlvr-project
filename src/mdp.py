@@ -230,68 +230,136 @@ class MultiTurnMDP:
 
         for turn_num in range(1, self.max_turns + 1):
             turn_start = time.monotonic()
-
-            # ── Step 1: Model generates a response ────────────────
             raw_response = self.llm.generate(messages, force_prefix="<think>\n")
-
-            # ── Step 2: Extract code from the response ────────────
-            extracted_code = self._extract_code(raw_response)
-
-            # --- Repetitive Loop Penalty ---
-            if extracted_code in seen_codes and extracted_code.strip() != '':
-                exec_result = ExecutionResult(
-                    stdout='',
-                    stderr='[RLVR PENALTY] You generated the exact same code as a previous turn.',
-                    return_code=-1,
-                    timed_out=False,
-                    elapsed_seconds=0.0,
-                    passed=False,
-                    reward=-1.0,
-                    formatted_feedback='[FAIL] Repetitive Loop: You generated the exact same code. You must try a different approach.',
-                    error_type='Repetitive_Loop',
-                    raw_code=extracted_code,
-                    error_line=-1,
-                    tests_passed=0,
-                    total_tests=0,
-                )
-                reward = -1.0
-                turn_elapsed = time.monotonic() - turn_start
-                
-                turn = Turn(
-                    turn_number=turn_num,
-                    prompt_messages=list(messages),
-                    raw_response=raw_response,
-                    extracted_code=extracted_code,
-                    execution_result=exec_result,
-                    reward=reward,
-                    elapsed_seconds=turn_elapsed,
-                )
-                trajectory.turns.append(turn)
-                trajectory.solved = False
-                trajectory.final_reward = reward
+            done, current_discount = self._process_turn(
+                trajectory=trajectory,
+                problem=problem,
+                messages=messages,
+                raw_response=raw_response,
+                turn_num=turn_num,
+                seen_codes=seen_codes,
+                current_discount=current_discount,
+                turn_start=turn_start,
+            )
+            if done:
                 break
-                
-            seen_codes.add(extracted_code)
 
-            # ── Step 3: Grade the code ────────────────────────────
-            # Step 2.75: Extract Self-Verification Tests
-            extracted_sv_tests = self._extract_self_tests(raw_response)
+        trajectory.total_elapsed = time.monotonic() - episode_start
 
-            exec_result = self.grader.grade(
-                extracted_code, problem["test_code"], extracted_sv_tests
+        return trajectory
+
+    def run_episodes_batch(
+        self, problem: Dict[str, str], group_size: int
+    ) -> List[Trajectory]:
+        """
+        Run `group_size` rollouts for the same problem using batched Turn-1
+        generation when the LLM supports `generate_batch()`.
+
+        Turn 1 runs all `group_size` completions in a single batched call (the
+        heaviest part of GRPO rollouts). Only trajectories that fail Turn 1
+        continue sequentially for Turns 2..max_turns with their individual
+        compiler/test feedback.
+        """
+        if group_size <= 0:
+            return []
+        if group_size == 1 or not hasattr(self.llm, "generate_batch"):
+            return [self.run_episode(problem) for _ in range(group_size)]
+
+        base_messages = self._build_initial_messages(problem)
+        batch_start = time.monotonic()
+        turn1_responses = self.llm.generate_batch(
+            [list(base_messages) for _ in range(group_size)],
+            force_prefix="<think>\n",
+        )
+        turn1_gen_elapsed = time.monotonic() - batch_start
+
+        trajectories: List[Trajectory] = []
+        for g in range(group_size):
+            traj_start = time.monotonic()
+            trajectory = Trajectory(
+                problem_id=problem["id"],
+                problem_description=problem["description"],
+                test_code=problem["test_code"],
+            )
+            messages = list(base_messages)
+            seen_codes = set()
+            current_discount = 1.0
+
+            done, current_discount = self._process_turn(
+                trajectory=trajectory,
+                problem=problem,
+                messages=messages,
+                raw_response=turn1_responses[g],
+                turn_num=1,
+                seen_codes=seen_codes,
+                current_discount=current_discount,
+                turn_start=traj_start - (turn1_gen_elapsed / group_size),
             )
 
-            # ── Step 4: Compute reward ────────────────────────────
-            reward = self._compute_reward(
-                exec_result, turn_num, raw_response, current_discount
+            if not done:
+                for turn_num in range(2, self.max_turns + 1):
+                    turn_start = time.monotonic()
+                    raw_response = self.llm.generate(messages, force_prefix="<think>\n")
+                    done, current_discount = self._process_turn(
+                        trajectory=trajectory,
+                        problem=problem,
+                        messages=messages,
+                        raw_response=raw_response,
+                        turn_num=turn_num,
+                        seen_codes=seen_codes,
+                        current_discount=current_discount,
+                        turn_start=turn_start,
+                    )
+                    if done:
+                        break
+
+            trajectory.total_elapsed = (
+                (turn1_gen_elapsed / group_size) + (time.monotonic() - traj_start)
             )
+            trajectories.append(trajectory)
 
-            turn_elapsed = time.monotonic() - turn_start
+        return trajectories
 
-            # ── Step 5: Record the turn ───────────────────────────
+    def _process_turn(
+        self,
+        trajectory: Trajectory,
+        problem: Dict[str, str],
+        messages: List[Dict[str, str]],
+        raw_response: str,
+        turn_num: int,
+        seen_codes: set,
+        current_discount: float,
+        turn_start: float,
+    ) -> tuple:
+        """
+        Grade a single generated response, append the Turn to `trajectory`,
+        update `messages` for retry if needed, and return `(done, next_discount)`.
+        """
+        extracted_code = self._extract_code(raw_response)
+
+        # --- Repetitive Loop Penalty ---
+        if extracted_code in seen_codes and extracted_code.strip() != "":
+            exec_result = ExecutionResult(
+                stdout="",
+                stderr="[RLVR PENALTY] You generated the exact same code as a previous turn.",
+                return_code=-1,
+                timed_out=False,
+                elapsed_seconds=0.0,
+                passed=False,
+                reward=-1.0,
+                formatted_feedback="[FAIL] Repetitive Loop: You generated the exact same code. You must try a different approach.",
+                error_type="Repetitive_Loop",
+                raw_code=extracted_code,
+                error_line=-1,
+                tests_passed=0,
+                total_tests=0,
+            )
+            reward = -1.0
+            turn_elapsed = max(0.0, time.monotonic() - turn_start)
+
             turn = Turn(
                 turn_number=turn_num,
-                prompt_messages=list(messages),  # snapshot
+                prompt_messages=list(messages),
                 raw_response=raw_response,
                 extracted_code=extracted_code,
                 execution_result=exec_result,
@@ -299,45 +367,63 @@ class MultiTurnMDP:
                 elapsed_seconds=turn_elapsed,
             )
             trajectory.turns.append(turn)
+            trajectory.solved = False
+            trajectory.final_reward = reward
+            return True, current_discount
 
-            # ── Step 6: Check terminal conditions ─────────────────
-            if exec_result.passed:
-                trajectory.solved = True
-                trajectory.final_reward = reward
-                break
+        seen_codes.add(extracted_code)
 
-            # If this is the last turn and it didn't pass, assign the partial process reward!
-            if turn_num == self.max_turns:
-                trajectory.final_reward = reward
-                break
+        # Extract Self-Verification Tests & Grade
+        extracted_sv_tests = self._extract_self_tests(raw_response)
+        exec_result = self.grader.grade(
+            extracted_code, problem["test_code"], extracted_sv_tests
+        )
 
-            # ── Step 7: Append feedback for next turn ─────────────
-            # This is the MDP state transition: the model's failed attempt
-            # and the grader's feedback become part of the new state.
-            # --- Adaptive Error Discounting (Dynamic MDP) ---
-            # Update the discount factor for the NEXT turn based on the severity of the error
-            if exec_result.error_type == "Timeout":
-                current_discount *= 0.5   # Harsh penalty for infinite loops
-            elif exec_result.error_type in ["Syntax_Error", "Indentation_Error", "Name_Error"]:
-                current_discount *= 0.8   # Moderate penalty for basic syntax errors
-            elif exec_result.error_type == "Assertion_Failure":
-                current_discount *= 0.9   # Gentle penalty for logic errors
-            else:
-                current_discount *= 0.95  # Very gentle penalty for other runtime errors
+        # Compute reward
+        reward = self._compute_reward(
+            exec_result, turn_num, raw_response, current_discount
+        )
+        turn_elapsed = max(0.0, time.monotonic() - turn_start)
 
-            messages.append({"role": "assistant", "content": raw_response})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": self._build_retry_prompt(
-                        exec_result, turn_num
-                    ),
-                }
-            )
+        turn = Turn(
+            turn_number=turn_num,
+            prompt_messages=list(messages),
+            raw_response=raw_response,
+            extracted_code=extracted_code,
+            execution_result=exec_result,
+            reward=reward,
+            elapsed_seconds=turn_elapsed,
+        )
+        trajectory.turns.append(turn)
 
-        trajectory.total_elapsed = time.monotonic() - episode_start
+        # Terminal conditions
+        if exec_result.passed:
+            trajectory.solved = True
+            trajectory.final_reward = reward
+            return True, current_discount
 
-        return trajectory
+        if turn_num == self.max_turns:
+            trajectory.final_reward = reward
+            return True, current_discount
+
+        # Adaptive Error Discounting for the next turn
+        if exec_result.error_type == "Timeout":
+            next_discount = current_discount * 0.5
+        elif exec_result.error_type in ["Syntax_Error", "Indentation_Error", "Name_Error"]:
+            next_discount = current_discount * 0.8
+        elif exec_result.error_type == "Assertion_Failure":
+            next_discount = current_discount * 0.9
+        else:
+            next_discount = current_discount * 0.95
+
+        messages.append({"role": "assistant", "content": raw_response})
+        messages.append(
+            {
+                "role": "user",
+                "content": self._build_retry_prompt(exec_result, turn_num),
+            }
+        )
+        return False, next_discount
 
     # ────────────────────────────────────────────────────────────────
     # Internal: Prompt Construction

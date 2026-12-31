@@ -21,7 +21,9 @@ from mdp import MultiTurnMDP, RewardConfig
 from hf_llm import HuggingFaceLLM
 from grpo_trainer import GRPOTrainer
 from rewards import compute_grpo_advantages, should_skip_batch_dapo
-from data_loader import get_mbpp_80_20, CurriculumScheduler
+from data_loader import load_benchmark, CurriculumScheduler
+from config_loader import load_yaml_config, apply_config_to_args
+from telemetry import TelemetryLogger
 
 
 DEFAULT_MODEL_NAME = "unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit"
@@ -93,8 +95,28 @@ def build_masked_trajectory(tokenizer, turns, max_length=4096):
     return torch.tensor([input_ids], dtype=torch.long), torch.tensor([labels], dtype=torch.long)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(description="Multi-Turn GRPO (RLVR) Training Loop")
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Optional YAML experiment config (e.g. configs/qwen7b_l4.yaml). Explicit CLI flags override YAML values.",
+    )
+    parser.add_argument(
+        "--benchmark",
+        type=str,
+        default="mbpp",
+        choices=["mbpp", "humaneval", "jsonl"],
+        help="Training benchmark dataset (default: mbpp).",
+    )
+    parser.add_argument(
+        "--dataset_path",
+        type=str,
+        default=None,
+        help="Path to local JSONL problem file when --benchmark jsonl.",
+    )
     parser.add_argument(
         "--model_name",
         type=str,
@@ -140,11 +162,40 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--phase1_end", type=int, default=150, help="End step for Curriculum Phase 1 (Easy only).")
     parser.add_argument("--phase2_end", type=int, default=400, help="End step for Curriculum Phase 2 (Easy+Medium).")
     parser.add_argument(
+        "--no_batch_rollouts",
+        action="store_true",
+        help="Disable batched Turn-1 rollout generation (fall back to sequential rollouts).",
+    )
+    parser.add_argument("--wandb", action="store_true", help="Stream metrics to Weights & Biases (requires `wandb`).")
+    parser.add_argument("--wandb_project", type=str, default="rlvr-grpo", help="Weights & Biases project name.")
+    parser.add_argument("--wandb_run_name", type=str, default=None, help="Optional Weights & Biases run name.")
+    parser.add_argument("--tensorboard", action="store_true", help="Stream metrics to TensorBoard (requires `tensorboard`).")
+    parser.add_argument(
         "--use_custom_rmsnorm",
         action="store_true",
         help="Enable custom Phase-3 Triton RMSNorm monkey-patch (optional; off by default to preserve Unsloth native kernels).",
     )
-    return parser.parse_args()
+
+    args = parser.parse_args(raw_argv)
+    args.batch_rollouts = not args.no_batch_rollouts
+    args.reward_weights = None
+
+    if args.config:
+        cli_provided = set()
+        for tok in raw_argv:
+            if tok.startswith("--"):
+                name = tok[2:].split("=", 1)[0]
+                if name == "scratch":
+                    name = "from_scratch"
+                elif name == "no_batch_rollouts":
+                    cli_provided.add("batch_rollouts")
+                cli_provided.add(name)
+        cfg = load_yaml_config(args.config)
+        apply_config_to_args(args, cfg, cli_provided)
+        if args.no_batch_rollouts:
+            args.batch_rollouts = False
+
+    return args
 
 
 def main():
@@ -162,13 +213,28 @@ def main():
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
 
     print("=" * 60)
-    print("RLVR Multi-Turn GRPO Training (MBPP + -100 Masking)")
-    print(f"GPU: {gpu_name} | Precision: {'BF16' if use_bf16 else 'FP16'}")
+    print(f"RLVR Multi-Turn GRPO Training ({args.benchmark.upper()} + -100 Masking)")
+    print(f"GPU: {gpu_name} | Precision: {'BF16' if use_bf16 else 'FP16'} | Batched T1: {args.batch_rollouts}")
     print(f"Model: {args.model_name} | Group Size: {args.group_size} | Grad Accum: {args.grad_accum_steps} | LR: {args.lr}")
+    if args.config:
+        print(f"Config: {args.config}")
     print(f"Output Dir: {os.path.abspath(args.output_dir)}")
     print("=" * 60)
 
-    train_problems, _ = get_mbpp_80_20()
+    train_problems, _ = load_benchmark(
+        benchmark=args.benchmark,
+        dataset_path=args.dataset_path,
+        train_ratio=0.8,
+    )
+
+    telemetry = TelemetryLogger(
+        output_dir=args.output_dir,
+        use_wandb=args.wandb,
+        use_tensorboard=args.tensorboard,
+        wandb_project=args.wandb_project,
+        run_name=args.wandb_run_name,
+        config=vars(args),
+    )
 
     # Initialize the 3-Phase Curriculum Scheduler
     scheduler = CurriculumScheduler(
@@ -238,11 +304,12 @@ def main():
         max_new_tokens=args.max_new_tokens,
         max_input_length=max(1024, args.max_seq_length - args.max_new_tokens),
     )
+    reward_cfg = RewardConfig.from_dict(getattr(args, "reward_weights", None))
     mdp = MultiTurnMDP(
         grader=grader,
         llm=llm,
         max_turns=args.max_turns,
-        reward_config=RewardConfig(discount_gamma=0.9, format_reward_weight=0.5),
+        reward_config=reward_cfg,
     )
 
     # Calculate optimizer updates for LR Scheduler (scaled by grad_accum_steps)
@@ -297,9 +364,20 @@ def main():
         else:
             current_lr = trainer.optimizer.param_groups[0]["lr"]
 
+        mean_loss = accum_loss / accum_count
+        mean_kl = accum_kl / accum_count
         print(
-            f"  [GRPO Opt #{opt_step}] Loss: {accum_loss / accum_count:.4f} | "
-            f"KL: {accum_kl / accum_count:.4f} | LR: {current_lr:.2e}"
+            f"  [GRPO Opt #{opt_step}] Loss: {mean_loss:.4f} | "
+            f"KL: {mean_kl:.4f} | LR: {current_lr:.2e}"
+        )
+        telemetry.log(
+            {
+                "grpo/loss": round(mean_loss, 6),
+                "grpo/kl": round(mean_kl, 6),
+                "grpo/lr": current_lr,
+                "grpo/opt_step": opt_step,
+            },
+            step=global_step,
         )
         accum_count = 0
         accum_loss = 0.0
@@ -337,17 +415,33 @@ def main():
                 "test_code": problem["test_code"],
             }
 
-            trajectories = []
             model.eval()
-            for g in range(trainer.group_size):
-                traj = mdp.run_episode(problem_dict)
-                trajectories.append(traj)
+            if args.batch_rollouts:
+                trajectories = mdp.run_episodes_batch(problem_dict, trainer.group_size)
+            else:
+                trajectories = [mdp.run_episode(problem_dict) for _ in range(trainer.group_size)]
+
+            for g, traj in enumerate(trajectories):
                 status = "SOLVED" if traj.solved else "FAILED"
                 print(f"  Rollout {g + 1}: {traj.num_turns} turns | Reward: {traj.final_reward:.2f} | {status}")
 
             rewards = [t.final_reward for t in trajectories]
             solved_flags = [t.solved for t in trajectories]
-            if should_skip_batch_dapo(rewards, solved_flags=solved_flags):
+            dapo_skipped = should_skip_batch_dapo(rewards, solved_flags=solved_flags)
+            telemetry.log(
+                {
+                    "problem_id": problem["id"],
+                    "difficulty": problem["difficulty"],
+                    "curriculum/phase": current_phase,
+                    "reward/mean": round(sum(rewards) / len(rewards), 4),
+                    "reward/max": round(max(rewards), 4),
+                    "rollout/solve_rate": round(sum(solved_flags) / len(solved_flags), 4),
+                    "rollout/avg_turns": round(sum(t.num_turns for t in trajectories) / len(trajectories), 3),
+                    "dapo/skipped": int(dapo_skipped),
+                },
+                step=global_step,
+            )
+            if dapo_skipped:
                 print("  [DAPO] Low/noise-only variance, skipping update.")
                 continue
 
@@ -466,6 +560,7 @@ def main():
         model.save_pretrained(checkpoint_dir)
 
     _run_optimizer_step()
+    telemetry.close()
     final_dir = os.path.join(args.output_dir, "grpo_saved_lora")
     print("=" * 60)
     print(f"Training Complete! Saving final QLoRA Adapters to {final_dir}")

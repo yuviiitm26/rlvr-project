@@ -1,0 +1,32 @@
+# Preset: Qwen2.5-1.5B on 1x NVIDIA T4 (16 GB, FP16 — Kaggle Free)
+model:
+  model_name: unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit
+  lora_r: 16
+  max_seq_length: 3072
+  max_new_tokens: 1024
+
+data:
+  benchmark: mbpp
+  phase1_end: 150
+  phase2_end: 400
+
+training:
+  epochs: 2
+  group_size: 4
+  grad_accum_steps: 4
+  lr: 5.0e-5
+  beta_kl: 0.04
+  max_turns: 3
+  temperature: 0.7
+  save_every: 50
+  batch_rollouts: true
+
+reward:
+  discount_gamma: 0.9
+  format_reward_weight: 0.2
+  syntax_reward_weight: 0.3
+  logic_reward_weight: 1.0
+  coverage_floor: 0.85
+  prm_weight: 1.0
+  self_verify_weight: 1.0
+  ast_complexity_weight: 1.0

@@ -8,9 +8,11 @@ Loads the MBPP sanitized dataset from HuggingFace and provides:
 """
 
 import ast
+import json
+from pathlib import Path
 import random
 from datasets import load_dataset, concatenate_datasets
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
 
 
 def _extract_target_signatures(code: str, test_list: List[str]) -> List[str]:
@@ -321,3 +323,130 @@ def get_mbpp_80_20() -> Tuple[List[Dict], List[Dict]]:
     print(f"[Data Loader] Loaded {len(eval_formatted)} Eval problems.")
     
     return train_formatted, eval_formatted
+
+
+# ════════════════════════════════════════════════════════════════════
+# Pluggable Benchmarks: HumanEval & Custom JSONL
+# ════════════════════════════════════════════════════════════════════
+
+def format_humaneval_problem(row: Dict) -> Dict:
+    """Format a single `openai/openai_humaneval` row into our standard problem dict."""
+    task_id = row["task_id"]
+    entry_point = row["entry_point"]
+    prompt_stub = row["prompt"].rstrip()
+    test_suite = row["test"].rstrip() + f"\ncheck({entry_point})"
+    canonical = row.get("canonical_solution", "")
+
+    description = (
+        "Complete the following Python function so it satisfies its docstring and passes all tests.\n\n"
+        f"```python\n{prompt_stub}\n```"
+    )
+    difficulty = _classify_difficulty(
+        code=f"def {entry_point}():\n{canonical}",
+        test_list=[ln for ln in row["test"].splitlines() if "assert " in ln],
+        prompt=prompt_stub,
+    )
+    return {
+        "id": task_id.replace("/", "_").lower(),
+        "description": description,
+        "raw_prompt": prompt_stub,
+        "entry_point": entry_point,
+        "test_code": test_suite,
+        "test_list": [test_suite],
+        "difficulty": difficulty,
+        "benchmark": "humaneval",
+    }
+
+
+def get_humaneval(train_split_ratio: float = 0.0) -> Tuple[List[Dict], List[Dict]]:
+    """
+    Loads the HumanEval benchmark (`openai/openai_humaneval`, 164 problems).
+
+    By default (`train_split_ratio=0.0`), returns `([], all_164_eval_problems)`
+    for zero-shot held-out evaluation. Pass a non-zero ratio (e.g. 0.7) to split
+    for RL training experiments.
+    """
+    print("[Data Loader] Loading HumanEval ('openai/openai_humaneval') from HuggingFace...")
+    ds = load_dataset("openai/openai_humaneval", split="test")
+    formatted = [format_humaneval_problem(row) for row in ds]
+
+    if train_split_ratio <= 0.0:
+        print(f"[Data Loader] Loaded {len(formatted)} HumanEval Eval problems (eval-only).")
+        return [], formatted
+
+    split_idx = max(1, min(len(formatted) - 1, int(len(formatted) * train_split_ratio)))
+    train_p, eval_p = formatted[:split_idx], formatted[split_idx:]
+    print(f"[Data Loader] Split HumanEval: {len(train_p)} Train / {len(eval_p)} Eval problems.")
+    return train_p, eval_p
+
+
+def get_jsonl_dataset(jsonl_path: str, train_ratio: float = 0.8) -> Tuple[List[Dict], List[Dict]]:
+    """
+    Loads a custom JSONL coding benchmark.
+
+    Each JSON line should contain:
+      - `id` (optional, auto-numbered if missing)
+      - `description` or `prompt` (problem statement)
+      - `test_code` (string) OR `test_list` (list of assert strings)
+      - `difficulty` (optional: 'easy' | 'medium' | 'hard', defaults to 'medium')
+    """
+    path = Path(jsonl_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Custom JSONL dataset not found: {jsonl_path}")
+
+    problems: List[Dict] = []
+    with path.open("r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            desc = row.get("description") or row.get("prompt")
+            if not desc:
+                raise ValueError(f"Row {idx} in {jsonl_path} missing 'description' or 'prompt'.")
+            test_list = row.get("test_list")
+            test_code = row.get("test_code") or ("\n".join(test_list) if test_list else "")
+            if not test_code:
+                raise ValueError(f"Row {idx} in {jsonl_path} missing 'test_code' or 'test_list'.")
+
+            problems.append(
+                {
+                    "id": str(row.get("id", f"custom_{idx}")),
+                    "description": desc,
+                    "test_code": test_code,
+                    "test_list": test_list or [test_code],
+                    "difficulty": str(row.get("difficulty", "medium")).lower(),
+                    "benchmark": "jsonl",
+                }
+            )
+
+    if len(problems) <= 1 or train_ratio <= 0.0:
+        return [], problems
+    if train_ratio >= 1.0:
+        return problems, []
+
+    split_idx = max(1, min(len(problems) - 1, int(len(problems) * train_ratio)))
+    print(f"[Data Loader] Loaded custom JSONL ({jsonl_path}): {split_idx} Train / {len(problems) - split_idx} Eval.")
+    return problems[:split_idx], problems[split_idx:]
+
+
+def load_benchmark(
+    benchmark: str = "mbpp",
+    dataset_path: Optional[str] = None,
+    train_ratio: float = 0.8,
+) -> Tuple[List[Dict], List[Dict]]:
+    """Unified benchmark dispatcher supporting 'mbpp', 'humaneval', 'both', and 'jsonl'."""
+    bench = benchmark.lower().strip()
+    if bench == "mbpp":
+        return get_mbpp_80_20()
+    if bench == "humaneval":
+        return get_humaneval(train_split_ratio=0.0 if train_ratio <= 0.0 else train_ratio)
+    if bench == "both":
+        mbpp_train, mbpp_eval = get_mbpp_80_20()
+        _, he_eval = get_humaneval(train_split_ratio=0.0)
+        return mbpp_train, mbpp_eval + he_eval
+    if bench == "jsonl":
+        if not dataset_path:
+            raise ValueError("--dataset_path is required when --benchmark=jsonl.")
+        return get_jsonl_dataset(dataset_path, train_ratio=train_ratio)
+    raise ValueError(f"Unsupported benchmark '{benchmark}'. Choose from: mbpp, humaneval, both, jsonl.")

@@ -38,7 +38,10 @@ An end-to-end post-training framework for teaching coding LLMs to reason, write 
   7. **Self-Verification (+0.5)** — Rewards models that write and pass their own assertions inside `<think>` alongside the real tests.
   8. **AST Cyclomatic Complexity (-0.3 to +0.2)** — Rewards flat, readable Python (`complexity <= 3`: +0.2) and penalizes deeply nested branching/loops (`>10`: -0.3).
 * **Hardened POSIX Sandbox ([`src/sandbox_grader.py`](src/sandbox_grader.py))**: Executes untrusted LLM code using `preexec_fn` privilege dropping (`os.setuid`, `os.setgid`, `os.setgroups([])`), kernel resource limits (`RLIMIT_AS=1024MB`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_NPROC=0`), minimal environment isolation, wall-clock timeouts, output truncation, and exact first-failure assertion/exception traceback reporting while still scoring all tests for partial credit.
-* **Leak-Free AST Signatures & 3-Phase Curriculum ([`src/data_loader.py`](src/data_loader.py))**: Loads `google-research-datasets/mbpp` (`sanitized`, 420 problems split **374 train / 46 held-out eval**), extracts only the required `def`/`class` signature(s) via `ast` without leaking implementations, classifies difficulty (**285 Easy / 85 Medium / 4 Hard**), and samples **without replacement** across Phases 1 → 3.
+* **YAML Experiment Configs & Configurable 8-Tier Rewards ([`configs/`](configs/), [`src/config_loader.py`](src/config_loader.py))**: Launch reproducible presets (`configs/qwen7b_l4.yaml`, `configs/qwen7b_a100.yaml`, `configs/qwen1.5b_t4.yaml`) via `--config`, override any field via CLI flags, and tune all 8 reward tier weights (or switch to `binary_only: true`) directly in YAML.
+* **Pluggable Benchmarks ([`src/data_loader.py`](src/data_loader.py))**: Train or evaluate seamlessly on `--benchmark mbpp`, `--benchmark humaneval`, `--benchmark both` (eval), or your own custom `--benchmark jsonl --dataset_path my_problems.jsonl`. Extracts leak-free `def`/`class` AST signatures and samples **without replacement** across 3 curriculum phases.
+* **Batched Turn-1 Rollouts ([`src/hf_llm.py`](src/hf_llm.py), [`src/mdp.py`](src/mdp.py))**: Generates all `G` Turn-1 completions in a single left-padded batched forward pass (`generate_batch`), retrying only failed trajectories on Turns 2–3 (disable with `--no_batch_rollouts`).
+* **Structured Telemetry ([`src/telemetry.py`](src/telemetry.py))**: Always writes zero-dependency `metrics.jsonl` to `--output_dir`, with optional `--wandb` and `--tensorboard` streaming.
 
 ---
 
@@ -80,16 +83,19 @@ Trained for **200 steps** (**45 GRPO optimizer updates**, `group_size=4`, `grad_
 
 ```text
 rlvr-project/
+├── configs/                 # Ready-to-run YAML experiment presets (L4, A100, T4)
 ├── src/
-│   ├── train_rlvr.py        # Multi-turn GRPO loop, BF16/FP16, grad accum & checkpoint resume
+│   ├── train_rlvr.py        # Multi-turn GRPO loop, YAML config, BF16/FP16, grad accum & telemetry
 │   ├── grpo_trainer.py      # Optimizer, GradScaler, LR scheduler & KL controller
-│   ├── eval_rlvr.py         # Held-out MBPP eval (Pass@1, Pass@K, Lift, Error Taxonomy, JSON)
-│   ├── mdp.py               # Multi-turn MDP orchestrator & <think>-safe code extractor
+│   ├── eval_rlvr.py         # Pluggable benchmark eval (MBPP, HumanEval, JSONL)
+│   ├── mdp.py               # Multi-turn MDP orchestrator, batched Turn-1 rollouts & <think>-safe extractor
 │   ├── sandbox_grader.py    # POSIX sandbox + real tracebacks + sys.settrace coverage
-│   ├── rewards.py           # 8-tier scorecard, HeuristicPRM, noise-aware DAPO, damped GRPO
-│   ├── data_loader.py       # MBPP loader, AST signatures & no-replacement CurriculumScheduler
+│   ├── rewards.py           # Configurable 8-tier scorecard, HeuristicPRM, noise-aware DAPO, damped GRPO
+│   ├── data_loader.py       # MBPP/HumanEval/JSONL loaders, AST signatures & CurriculumScheduler
+│   ├── config_loader.py     # YAML config parser with CLI override precedence
+│   ├── telemetry.py         # Structured metrics.jsonl + optional W&B / TensorBoard logger
 │   ├── problems.py          # Local problem bank (fallback/testing)
-│   ├── hf_llm.py            # Generation wrapper with configurable context budget
+│   ├── hf_llm.py            # Single & left-padded batched generation wrapper
 │   ├── fused_rmsnorm.py     # Triton fused RMSNorm kernel patch
 │   ├── verify_kernel.py     # Triton RMSNorm verification script
 │   ├── radix_cache.py       # Radix cache utility
@@ -128,18 +134,14 @@ pip install -e ".[train,dev]"
 pytest  # Run CPU unit test suite (sandbox, rewards, MDP, masking, curriculum)
 chmod +x src/setup_sandbox.sh && ./src/setup_sandbox.sh
 
-# 1. Baseline evaluation
-rlvr-eval --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path base --output_json eval_base.json
+# 1. Baseline evaluation (supports --benchmark mbpp | humaneval | both | jsonl)
+rlvr-eval --benchmark mbpp --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path base --output_json eval_base.json
 
-# 2. Multi-Turn GRPO training (auto-detects BF16 on A100/L4, FP16 on T4)
-rlvr-train \
-  --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit \
-  --from_scratch --epochs 1 --max_steps 200 \
-  --group_size 4 --grad_accum_steps 4 --lora_r 16 --lr 2e-5 \
-  --phase1_end 40 --phase2_end 120 --save_every 25 2>&1 | tee training_logs.txt
+# 2. Multi-Turn GRPO training using a YAML preset (CLI flags override YAML; optional --wandb / --tensorboard)
+rlvr-train --config configs/qwen7b_l4.yaml --output_dir ./runs/l4_exp --wandb 2>&1 | tee training_logs.txt
 
-# 3. Post-training evaluation & telemetry chart
-rlvr-eval --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path grpo_saved_lora --output_json eval_rlvr.json
+# 3. Post-training evaluation (MBPP + HumanEval) & telemetry chart
+rlvr-eval --benchmark both --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path ./runs/l4_exp/grpo_saved_lora --output_json eval_rlvr.json
 python tools/plot_metrics.py --log_file training_logs.txt --output docs/training_metrics.png
 ```
 
@@ -154,4 +156,5 @@ Released under the [Apache 2.0 License](LICENSE). Contributions are welcome — 
 - [x] **Fix MBPP Prompt Signatures & Real Tracebacks**: AST signature extraction + full assertion/exception tracebacks for multi-turn debugging.
 - [x] **Core GRPO Math & Stability**: Exact prefix-diff `-100` masking, on-policy PPO + Schulman k3 KL, noise-aware DAPO, `std_floor` damping, and 4-prompt gradient accumulation.
 - [x] **Scale to 7B on Colab Pro (L4 / BF16)**: Completed full 200-step GRPO run + Before/After held-out evaluation on `Qwen2.5-Coder-7B-Instruct`.
-- [ ] **Unsaturated Benchmarks & Batched Rollouts**: Add HumanEval / LiveCodeBench training & eval + batched Turn-1 rollout generation (3–4× faster on A100/L4) for 500–2,000+ optimizer updates.
+- [x] **YAML Configs, Pluggable Benchmarks & Batched Rollouts**: Added `configs/*.yaml` presets, configurable 8-tier reward weights, HumanEval & JSONL dataset loaders, left-padded batched Turn-1 rollouts, and `metrics.jsonl` / W&B / TensorBoard telemetry.
+- [ ] **Unsaturated Competition Benchmarks (LiveCodeBench / CodeContests)**: Scale 7B training to 500–2,000+ optimizer updates on harder, unsaturated coding benchmarks.

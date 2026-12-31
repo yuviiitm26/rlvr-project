@@ -38,19 +38,58 @@ import numpy as np
 
 @dataclass
 class RewardConfig:
-    """Configuration for reward computation."""
+    """Configuration for 8-tier verifiable reward computation."""
 
     discount_gamma: float = 0.9
     """Per-turn discount factor. γ=0.9 means solving on turn 2 gives 0.9x reward."""
 
     binary_only: bool = False
-    """If True, ignore discount — pure binary {0, 1} rewards."""
+    """If True, ignore dense shaping — pure binary {0, 1} rewards."""
 
-    format_reward_weight: float = 0.1
-    """Weight for format compliance bonus in composite reward."""
+    format_reward_weight: float = 0.2
+    """Max format compliance bonus (+0.1 <think> + 0.1 code block after </think>)."""
+
+    syntax_reward_weight: float = 0.3
+    """Bonus for code that compiles and executes past syntax/name/type checks."""
+
+    logic_reward_weight: float = 1.0
+    """Max logic pass-ratio reward (scaled by bounded coverage & turn discount)."""
+
+    coverage_floor: float = 0.85
+    """Lower bound for coverage multiplier: floor + (1 - floor) * cov_ratio."""
+
+    speed_reward_fast: float = 0.5
+    """Optimization bonus for passing solutions completing in < 0.1s."""
+
+    speed_reward_medium: float = 0.2
+    """Optimization bonus for passing solutions completing in < 0.5s."""
+
+    length_penalty_per_1k: float = 0.05
+    """Penalty per 1,000 generated characters."""
+
+    length_penalty_cap: float = 0.5
+    """Maximum magnitude of length penalty."""
+
+    prm_weight: float = 1.0
+    """Multiplier applied to HeuristicPRM score (raw max = 0.5)."""
+
+    self_verify_weight: float = 1.0
+    """Multiplier applied to self-verification bonus (raw max = 0.5)."""
+
+    ast_complexity_weight: float = 1.0
+    """Multiplier applied to AST cyclomatic complexity bonus/penalty (-0.3 to +0.2)."""
 
     max_turns: int = 4
     """Maximum turns allowed in an episode."""
+
+    @classmethod
+    def from_dict(cls, overrides: dict | None) -> "RewardConfig":
+        """Build a RewardConfig from a YAML/dict mapping, ignoring unknown keys."""
+        if not overrides:
+            return cls()
+        valid_fields = {f for f in cls.__dataclass_fields__}
+        filtered = {k: v for k, v in overrides.items() if k in valid_fields}
+        return cls(**filtered)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -239,96 +278,84 @@ def composite_reward(
 
     Theoretical Max Score ≈ 3.2  (all bonuses, zero penalties, turn 1 solve)
     """
+    if config.binary_only:
+        return binary_reward(bool(getattr(exec_result, "passed", False)))
+
     total_reward = 0.0
 
-    # 1. Formatting Reward (+0.2 max)
+    # 1. Formatting Reward (default +0.2 max: half for <think>, half for code block after </think>)
+    fmt_half = config.format_reward_weight * 0.5
     has_think = "<think>" in response and "</think>" in response
     if has_think:
-        total_reward += 0.1
-    # Check for a closed ```python block AFTER </think> (if </think> exists)
+        total_reward += fmt_half
     code_region = response[response.lower().rfind("</think>") + len("</think>"):] if has_think else response
     if "```python" in code_region and code_region.count("```") >= 2:
-        total_reward += 0.1
+        total_reward += fmt_half
 
-    # 2. Syntax Reward (+0.3 max)
-    # If the code compiled and ran far enough to hit an AssertionError (or it passed),
-    # it means the Python syntax was valid.
+    # 2. Syntax Reward (default +0.3 max)
     error_type = getattr(exec_result, "error_type", "None")
     syntax_failures = ["Syntax_Error", "Indentation_Error", "Name_Error", "Type_Error"]
-    
-    if error_type not in syntax_failures and not (error_type == "None" and not exec_result.passed and exec_result.return_code != 0):
-        # We give the +0.3 if it passed, or if the failure was an assertion/timeout (meaning it compiled)
-        total_reward += 0.3
 
-    # 3. Logic Reward (+1.0 max)
+    if error_type not in syntax_failures and not (error_type == "None" and not exec_result.passed and exec_result.return_code != 0):
+        total_reward += config.syntax_reward_weight
+
+    # 3. Logic Reward (default +1.0 max)
     passed_tests = getattr(exec_result, "tests_passed", 0)
     total_tests = getattr(exec_result, "total_tests", 0)
-    
+
     if total_tests > 0:
-        logic_score = (passed_tests / total_tests) * 1.0
-        
+        logic_score = (passed_tests / total_tests) * config.logic_reward_weight
+
         # --- Coverage Reward Scaling (bounded) ---
-        # Mildly rewards tight dead-code-free solutions (0.85x to 1.0x) without
-        # harshly punishing defensive edge-case guards not exercised by MBPP tests.
         cov_hit = getattr(exec_result, "coverage_hit", 0)
         cov_total = getattr(exec_result, "coverage_total", 0)
 
         if cov_total > 0 and passed_tests == total_tests:
             cov_ratio = min(cov_hit / cov_total, 1.0)
-            logic_score = logic_score * (0.85 + 0.15 * cov_ratio)
-            
+            floor = config.coverage_floor
+            logic_score = logic_score * (floor + (1.0 - floor) * cov_ratio)
+
         # Discount logic score by turn to penalize multi-turn thrashing
         if current_discount is None:
-            # Fallback to static discount
             discounted_logic = logic_score * (config.discount_gamma ** (turn - 1))
         else:
-            # Use dynamic adaptive discount
             discounted_logic = logic_score * current_discount
         total_reward += discounted_logic
 
-    # 4. Optimization Reward (+0.5 max)
-    # Only award if the code actually solved the problem perfectly
+    # 4. Optimization Reward (default +0.5 / +0.2)
     if exec_result.passed and passed_tests == total_tests and total_tests > 0:
         elapsed = getattr(exec_result, "elapsed_seconds", 999.0)
         if elapsed < 0.1:
-            total_reward += 0.5
+            total_reward += config.speed_reward_fast
         elif elapsed < 0.5:
-            # Partial credit for slightly slower code
-            total_reward += 0.2
+            total_reward += config.speed_reward_medium
 
-    # 5. Length & Efficiency Penalty (Max -0.5 penalty)
-    # Discourages rambling in the <think> tags or generating bloated code.
-    # We apply a -0.05 penalty for every 1000 characters generated.
-    length_penalty = - (len(response) / 1000.0) * 0.05
-    length_penalty = max(length_penalty, -0.5) # Cap the penalty at -0.5
+    # 5. Length & Efficiency Penalty (default -0.05/1k chars, capped at -0.5)
+    length_penalty = -(len(response) / 1000.0) * config.length_penalty_per_1k
+    length_penalty = max(length_penalty, -config.length_penalty_cap)
     total_reward += length_penalty
 
-    # 6. Process Reward Model (PRM) (+0.5 max)
-    # Evaluates the internal logic steps independently of the outcome.
-    think_match = re.search(r'<think>(.*?)</think>', response, re.DOTALL | re.IGNORECASE)
-    if think_match:
-        think_content = think_match.group(1)
-        prm = HeuristicPRM()
-        prm_score = prm.evaluate(think_content)
-        total_reward += prm_score
+    # 6. Process Reward Model (PRM) (default +0.5 max)
+    if config.prm_weight > 0:
+        think_match = re.search(r'<think>(.*?)</think>', response, re.DOTALL | re.IGNORECASE)
+        if think_match:
+            think_content = think_match.group(1)
+            prm = HeuristicPRM()
+            total_reward += prm.evaluate(think_content) * config.prm_weight
 
-    # 7. Self-Verification Reward (+0.5 max)
-    # Rewards the model if it successfully wrote its own test cases AND passed the real tests.
+    # 7. Self-Verification Reward (default +0.5 max)
     sv_passed = getattr(exec_result, "sv_passed", 0)
     sv_total = getattr(exec_result, "sv_total", 0)
-    
-    if exec_result.passed and passed_tests == total_tests and total_tests > 0:
-        if sv_total > 0:
-            # Massive bonus for self-verification
-            if sv_passed == sv_total and sv_total >= 2:
-                total_reward += 0.5
-            else:
-                # Partial bonus
-                total_reward += (sv_passed / sv_total) * 0.2
 
-    # 8. AST Complexity (Pythonic Code) Bonus/Penalty (-0.3 to +0.2)
-    # Rewards flat, readable code and penalizes deeply nested spaghetti code.
-    if exec_result.passed and passed_tests == total_tests and total_tests > 0:
+    if config.self_verify_weight > 0 and exec_result.passed and passed_tests == total_tests and total_tests > 0:
+        if sv_total > 0:
+            if sv_passed == sv_total and sv_total >= 2:
+                total_reward += 0.5 * config.self_verify_weight
+            else:
+                total_reward += (sv_passed / sv_total) * 0.2 * config.self_verify_weight
+
+    # 8. AST Complexity Bonus/Penalty (default -0.3 to +0.2)
+    if config.ast_complexity_weight > 0 and exec_result.passed and passed_tests == total_tests and total_tests > 0:
         import ast
         try:
             tree = ast.parse(exec_result.raw_code)
@@ -336,17 +363,19 @@ def composite_reward(
             for node in ast.walk(tree):
                 if isinstance(node, (ast.If, ast.For, ast.While, ast.Try, ast.ExceptHandler, ast.With, ast.ListComp, ast.DictComp)):
                     complexity += 1
-            
+
+            ast_delta = 0.0
             if complexity <= 3:
-                total_reward += 0.2 # Very flat, elegant
+                ast_delta = 0.2
             elif complexity <= 5:
-                total_reward += 0.1 # Standard, clean
+                ast_delta = 0.1
             elif complexity > 10:
-                total_reward -= 0.3 # High cyclomatic complexity (Spaghetti)
+                ast_delta = -0.3
             elif complexity > 7:
-                total_reward -= 0.1 # Starting to get messy
+                ast_delta = -0.1
+            total_reward += ast_delta * config.ast_complexity_weight
         except Exception:
-            pass # Ignore parsing errors here (handled by syntax reward)
+            pass
 
     return total_reward
 

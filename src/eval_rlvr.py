@@ -21,7 +21,7 @@ from unsloth import FastLanguageModel
 from sandbox_grader import PythonJailGrader
 from mdp import MultiTurnMDP, RewardConfig
 from hf_llm import HuggingFaceLLM
-from data_loader import get_mbpp_80_20
+from data_loader import load_benchmark
 from rewards import format_compliance_reward
 
 
@@ -78,6 +78,19 @@ def parse_args() -> argparse.Namespace:
         help="Max sequence length for inference (default: 4096).",
     )
     parser.add_argument(
+        "--benchmark",
+        type=str,
+        default="mbpp",
+        choices=["mbpp", "humaneval", "both", "jsonl"],
+        help="Benchmark suite to evaluate on (default: mbpp).",
+    )
+    parser.add_argument(
+        "--dataset_path",
+        type=str,
+        default=None,
+        help="Path to custom JSONL dataset when --benchmark=jsonl.",
+    )
+    parser.add_argument(
         "--max_problems",
         type=int,
         default=None,
@@ -105,7 +118,11 @@ def main():
     print("RLVR Evaluation (Pass@1, Pass@K & Self-Correction Metrics)")
     print("=" * 60)
 
-    _, eval_problems = get_mbpp_80_20()
+    _, eval_problems = load_benchmark(
+        benchmark=args.benchmark,
+        dataset_path=args.dataset_path,
+        train_ratio=0.0,
+    )
     if args.max_problems is not None:
         eval_problems = eval_problems[: args.max_problems]
 

@@ -263,12 +263,36 @@ class PythonJailGrader:
         """Combine solution code and test assertions into a single executable, wrapped for partial credit."""
 
         def wrap_tests(tests_str, passed_var, total_var, record_err=False):
-            lines = tests_str.strip().split("\n")
+            raw_lines = [ln for ln in tests_str.strip().split("\n") if ln.strip() and not ln.strip().startswith("#")]
+            if not raw_lines:
+                return ""
+
+            # Multi-line test blocks (e.g. HumanEval's `def check(candidate): ...`)
+            # must be executed as a single block rather than splitting per line.
+            is_multiline_block = any(
+                ln.startswith((" ", "\t")) or ln.lstrip().startswith(("def ", "class ", "for ", "while ", "if ", "with "))
+                for ln in raw_lines
+            )
+            if is_multiline_block:
+                indented = "\n".join("    " + ln for ln in tests_str.strip().split("\n"))
+                wrapped = ["try:", indented, f"    {passed_var} += 1", "except AssertionError as _e:"]
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append("        _rlvr_first_err = 'AssertionError in test suite: ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append("except Exception as _e:")
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append("        _rlvr_first_err = type(_e).__name__ + ' in test suite: ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append(f"{total_var} += 1")
+                return "\n".join(wrapped)
+
             wrapped = []
-            for line in lines:
+            for line in raw_lines:
                 stripped = line.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
                 escaped = repr(stripped)
                 wrapped.append("try:")
                 wrapped.append(f"    {stripped}")
