@@ -6,22 +6,18 @@ An end-to-end post-training framework for teaching coding LLMs to reason, write 
 
 > **Branch Guide:** `main` preserves the minimal security-hardened Phase 6 baseline. The `iterations` branch contains the full 8-tier dense reward engine, `sys.settrace` execution coverage, AST cyclomatic complexity scoring, leak-free AST function signatures, 3-phase curriculum learning, BF16 / Colab Pro L4 & A100 support, 4-prompt gradient accumulation, and `Qwen2.5-Coder-7B` results.
 
+[![CI](https://github.com/yuviiitm26/rlvr-project/actions/workflows/ci.yml/badge.svg?branch=iterations)](https://github.com/yuviiitm26/rlvr-project/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yuviiitm26/rlvr-project/blob/iterations/colab_deploy/rlvr_colab_pro.ipynb)
 [![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwen2.5--coder--7b--rlvr--grpo--lora-yellow)](https://huggingface.co/yuviiitm/qwen2.5-coder-7b-rlvr-grpo-lora)
 
 ---
 
-## Architecture
+## Architecture & How GRPO Works
 
-```mermaid
-flowchart LR
-    P["MBPP Problem\n(AST Signature + 3-Phase Curriculum)"] --> LLM["Qwen2.5-Coder-7B / 1.5B\n(4-bit Unsloth + LoRA + BF16)"]
-    LLM -->|"<think> + Python code"| SB["POSIX Sandbox\n(setuid/setrlimit + timeout)"]
-    SB -->|"Real assertion/exception\ntracebacks (Turn 1 → Turn 3)"| MDP["Multi-Turn MDP\n(-100 env/header masking)"]
-    MDP -->|"Execution + AST +\nsys.settrace metrics"| R["8-Tier Verifiable\nReward Scorecard"]
-    R --> GRPO["On-Policy GRPO + Schulman k3 KL\n+ Noise-Aware DAPO + Grad Accum"]
-    GRPO -->|"Linear Warmup +\nCosine Decay"| LLM
-```
+![Multi-Turn RLVR Architecture](docs/linkedin_architecture.png)
+
+![How Multi-Turn GRPO Learns](docs/linkedin_grpo_explainer.png)
 
 ---
 
@@ -63,6 +59,8 @@ Trained for **200 steps** (**45 GRPO optimizer updates**, `group_size=4`, `grad_
 | **Turn-1 Format Compliance** | **100.0%** (46/46) | **100.0%** (46/46) | **100% preserved** |
 | **Mean Final Reward** | **1.796** | **1.734** | -0.062 |
 
+![Qwen2.5-Coder-7B Base vs. RLVR Evaluation](docs/linkedin_evaluation.png)
+
 **Key Engineering Findings:**
 1. **Zero Degradation & Bounded Drift:** Across 45 optimizer steps on a single 22 GB L4, Schulman k3 KL stayed tightly controlled (`0.0008 → 0.0234`) with zero mode collapse and `100%` format compliance retained.
 2. **Stronger Multi-Turn Self-Correction:** Rescued failures on turns 2–3 increased from **+4 (+8.7 pts)** to **+5 (+10.9 pts)**, Easy Pass@3 climbed to **86.8%**, and Turn-1 `Indentation_Error` dropped (`3 → 2`).
@@ -86,7 +84,6 @@ rlvr-project/
 │   ├── train_rlvr.py        # Multi-turn GRPO loop, BF16/FP16, grad accum & checkpoint resume
 │   ├── grpo_trainer.py      # Optimizer, GradScaler, LR scheduler & KL controller
 │   ├── eval_rlvr.py         # Held-out MBPP eval (Pass@1, Pass@K, Lift, Error Taxonomy, JSON)
-│   ├── evaluate_rlvr.py     # Legacy evaluation helper
 │   ├── mdp.py               # Multi-turn MDP orchestrator & <think>-safe code extractor
 │   ├── sandbox_grader.py    # POSIX sandbox + real tracebacks + sys.settrace coverage
 │   ├── rewards.py           # 8-tier scorecard, HeuristicPRM, noise-aware DAPO, damped GRPO
@@ -99,13 +96,19 @@ rlvr-project/
 │   ├── patch_unsloth.py     # Optional autograd patch for custom Triton RMSNorm
 │   ├── setup_sandbox.sh     # Linux sandboxuser & /tmp/ai_workspace initialization
 │   └── test_sandbox.py      # Sandbox security validation suite
+├── tests/                   # Automated pytest suite (CPU, runs in GitHub Actions CI)
+├── .github/                 # CI workflow + Issue/PR templates
 ├── colab_deploy/
 │   └── rlvr_colab_pro.ipynb # 1-click Colab Pro A100/L4 notebook with Drive checkpointing
 ├── kaggle_deploy/           # Notebooks & API deployment scripts for Kaggle T4
-├── eval_deploy/             # Evaluation notebook & Phase 6 report
-├── tools/                   # Log analysis, plotting (plot_metrics.py) & sync utilities
-├── docs/                    # Execution reports & telemetry plots
+├── eval_deploy/             # Evaluation notebook & Phase 6/8 results report
+├── tools/
+│   └── plot_metrics.py      # Training telemetry plotter
+├── docs/                    # Architecture diagrams, evaluation charts & animation scripts
+├── pyproject.toml           # Installable package & CLI entry points (rlvr-train, rlvr-eval)
 ├── requirements.txt         # Python dependencies
+├── LICENSE                  # Apache 2.0
+├── CONTRIBUTING.md          # Contribution & dev test guide
 ├── .env.example             # Environment variable template (no secrets committed)
 └── .gitignore
 ```
@@ -117,27 +120,33 @@ rlvr-project/
 ### Option 1 — 1-Click Google Colab Pro (L4 / A100, Recommended)
 Open [`colab_deploy/rlvr_colab_pro.ipynb`](https://colab.research.google.com/github/yuviiitm26/rlvr-project/blob/iterations/colab_deploy/rlvr_colab_pro.ipynb), select **Runtime → Change runtime type → A100 or L4 GPU**, and run Cells **1 → 8**. Checkpoints, JSON evals, and charts persist automatically to Google Drive.
 
-### Option 2 — CLI (Linux + GPU)
+### Option 2 — Install & Run Locally (Linux + GPU)
 ```bash
 git clone -b iterations https://github.com/yuviiitm26/rlvr-project.git
 cd rlvr-project
-pip install -r requirements.txt
+pip install -e ".[train,dev]"
+pytest  # Run CPU unit test suite (sandbox, rewards, MDP, masking, curriculum)
 chmod +x src/setup_sandbox.sh && ./src/setup_sandbox.sh
 
 # 1. Baseline evaluation
-python src/eval_rlvr.py --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path base --output_json eval_base.json
+rlvr-eval --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path base --output_json eval_base.json
 
 # 2. Multi-Turn GRPO training (auto-detects BF16 on A100/L4, FP16 on T4)
-python -u src/train_rlvr.py \
+rlvr-train \
   --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit \
   --from_scratch --epochs 1 --max_steps 200 \
   --group_size 4 --grad_accum_steps 4 --lora_r 16 --lr 2e-5 \
   --phase1_end 40 --phase2_end 120 --save_every 25 2>&1 | tee training_logs.txt
 
 # 3. Post-training evaluation & telemetry chart
-python src/eval_rlvr.py --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path grpo_saved_lora --output_json eval_rlvr.json
+rlvr-eval --model_name unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit --lora_path grpo_saved_lora --output_json eval_rlvr.json
 python tools/plot_metrics.py --log_file training_logs.txt --output docs/training_metrics.png
 ```
+
+---
+
+## License & Contributing
+Released under the [Apache 2.0 License](LICENSE). Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

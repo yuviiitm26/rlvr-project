@@ -1,0 +1,131 @@
+{
+  "id": "rlvr-grpo-7b",
+  "title": "Multi-Turn RLVR: Teaching Qwen 7B to Debug Itself",
+  "brand": "YUVRAJ GOSAIN • RLVR",
+  "preset": "portrait",
+  "fps": 30,
+  "voice": "en-US-AndrewNeural",
+  "rate": "+4%",
+  "whisper_model": "base.en",
+  "language": "en",
+  "lead_in_sec": 0.25,
+  "gap_sec": 0.35,
+  "tail_sec": 0.55,
+  "scenes": [
+    {
+      "layout": "hero",
+      "eyebrow": "RLVR POST-TRAINING",
+      "title": "Can Python Train an AI?",
+      "subtitle": "Zero human labels. Zero learned reward models.",
+      "accent": "#38BDF8",
+      "narration": "What if Python itself taught an AI to debug code? No human labels. No learned reward model."
+    },
+    {
+      "layout": "hero",
+      "eyebrow": "THE PROBLEM",
+      "title": "Static Training Gets Stuck",
+      "subtitle": "Copying answers doesn't teach recovery from real errors.",
+      "accent": "#F87171",
+      "narration": "Most AI training copies static answers or trusts fragile judges. When real code fails, the model gets stuck."
+    },
+    {
+      "layout": "cards",
+      "eyebrow": "STEP 01 • THE LOOP",
+      "title": "Write, Run, Self-Debug",
+      "accent": "#FB923C",
+      "cards": [
+        {
+          "tag": "POLICY LLM",
+          "title": "Qwen 7B Writes Code",
+          "desc": "Thinks in tags, then outputs Python.",
+          "accent": "#A78BFA"
+        },
+        {
+          "tag": "SANDBOX",
+          "title": "Locked Linux Jail",
+          "desc": "Isolates untrusted code with kernel limits.",
+          "accent": "#F87171"
+        },
+        {
+          "tag": "3 RETRIES",
+          "title": "Real Error Tracebacks",
+          "desc": "Feeds failed assertions back to fix bugs.",
+          "accent": "#FB923C"
+        }
+      ],
+      "narration": "First, Qwen 7B writes code into a locked Linux sandbox. Second, real tracebacks bounce back for up to three tries."
+    },
+    {
+      "layout": "cards",
+      "eyebrow": "STEP 02 • THE JUDGE",
+      "title": "8-Tier Verifiable Score",
+      "accent": "#34D399",
+      "cards": [
+        {
+          "tag": "ACCURACY",
+          "title": "Tests × Line Coverage",
+          "desc": "Tracks executed lines with sys.settrace.",
+          "accent": "#34D399"
+        },
+        {
+          "tag": "QUALITY",
+          "title": "Speed & AST Cleanliness",
+          "desc": "Rewards fast code and flat logic.",
+          "accent": "#38BDF8"
+        },
+        {
+          "tag": "REASONING",
+          "title": "Self-Tests & PRM",
+          "desc": "Checks reasoning structure and self-asserts.",
+          "accent": "#A78BFA"
+        }
+      ],
+      "narration": "Every attempt hits an eight-tier verifiable scorecard. It grades passing tests, live line coverage, speed, complexity, and self-written assertions."
+    },
+    {
+      "layout": "cards",
+      "eyebrow": "STEP 03 • GRPO MATH",
+      "title": "Learn Without a Critic",
+      "accent": "#FACC15",
+      "cards": [
+        {
+          "tag": "G = 4",
+          "title": "Group Advantages",
+          "desc": "Boosts winning code, suppresses weak runs.",
+          "accent": "#34D399"
+        },
+        {
+          "tag": "MASK -100",
+          "title": "Exact Token Masking",
+          "desc": "Gradients train only on model tokens.",
+          "accent": "#A78BFA"
+        },
+        {
+          "tag": "KL ANCHOR",
+          "title": "Frozen Base Tether",
+          "desc": "Schulman KL keeps LoRA weights stable.",
+          "accent": "#FACC15"
+        }
+      ],
+      "narration": "Next, GRPO compares four attempts per problem. Winners pull weights up, weak runs push down, and minus 100 masks hide tracebacks. A KL anchor prevents collapse."
+    },
+    {
+      "layout": "metric",
+      "eyebrow": "46 UNSEEN MBPP TESTS",
+      "metric": "80.4%",
+      "metric_label": "Pass@3 • +10.9 pt Self-Correction Lift",
+      "subtitle": "100% format compliance & zero reward hacking on 1x L4 GPU.",
+      "accent": "#34D399",
+      "narration": "On unseen tests, it held 80.4% Pass at 3. Self-correction lift reached plus 10.9 points on one L4 GPU."
+    },
+    {
+      "layout": "cta",
+      "eyebrow": "OPEN SOURCE",
+      "title": "Try the Code & Weights",
+      "subtitle": "1-click Colab notebook + 7B QLoRA adapters on Hugging Face.",
+      "cta": "github.com/yuviiitm26/rlvr-project",
+      "accent": "#38BDF8",
+      "narration": "Grab the open-source code and 7B weights today. Links to GitHub and Hugging Face are on screen."
+    }
+  ]
+}
