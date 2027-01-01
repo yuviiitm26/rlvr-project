@@ -1,0 +1,16 @@
+{
+  "id": "yuvrajgosainiitm/rlvr-project-eval",
+  "title": "RLVR Project Eval",
+  "code_file": "rlvr_eval.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "yuvrajgosainiitm/rlvr-project-phase-5"
+  ],
+  "model_sources": []
+}

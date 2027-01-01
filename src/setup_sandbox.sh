@@ -16,15 +16,14 @@ else
     useradd -m -s /bin/bash sandboxuser
 fi
 
-# 2. Setup the sandbox execution directory
-SANDBOX_DIR="/tmp/rlvr_sandbox"
+# 2. Setup the sandbox execution directory (matches PythonJailGrader default workspace)
+SANDBOX_DIR="/tmp/ai_workspace"
 echo "Setting up sandbox directory at $SANDBOX_DIR..."
-mkdir -p $SANDBOX_DIR
+mkdir -p "$SANDBOX_DIR"
 
-# 3. Restrict permissions
-# Only sandboxuser can read/write inside this specific directory
-chown -R sandboxuser:sandboxuser $SANDBOX_DIR
-chmod -R 700 $SANDBOX_DIR
+# 3. Permissions: root writes 0644 temp scripts, sandboxuser reads & executes
+chown root:sandboxuser "$SANDBOX_DIR"
+chmod 755 "$SANDBOX_DIR"
 
 # 4. (Optional) Network isolation using iptables
 # In a full production environment, we drop all outbound packets for sandboxuser

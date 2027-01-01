@@ -166,12 +166,12 @@ class MultiTurnMDP:
         "You are a Python coding assistant. Your task is to write correct "
         "Python code that passes all test assertions.\n\n"
         "RULES:\n"
-        "1. Wrap your code in a ```python code block.\n"
-        "2. Before writing code, reason about the problem inside "
-        "<think></think> tags.\n"
-        "3. Write ONLY the solution function(s). Do NOT include test code.\n"
-        "4. If you receive error feedback, analyze it carefully and fix "
-        "your solution.\n"
+        "1. Before writing code, reason about the problem inside <think></think> tags.\n"
+        "2. INSIDE your <think> tags, you MUST write your own test cases to verify your logic. "
+        "Write these tests in a ```python block containing `assert` statements.\n"
+        "3. AFTER the <think> tags, write ONLY the final solution function(s) wrapped in a ```python block. "
+        "Do NOT include test code in the final solution block.\n"
+        "4. If you receive error feedback, analyze it carefully and fix your solution.\n"
     )
 
     def __init__(
@@ -225,32 +225,141 @@ class MultiTurnMDP:
         messages = self._build_initial_messages(problem)
 
         episode_start = time.monotonic()
+        seen_codes = set()
+        current_discount = 1.0
 
         for turn_num in range(1, self.max_turns + 1):
             turn_start = time.monotonic()
-
-            # ── Step 1: Model generates a response ────────────────
             raw_response = self.llm.generate(messages, force_prefix="<think>\n")
+            done, current_discount = self._process_turn(
+                trajectory=trajectory,
+                problem=problem,
+                messages=messages,
+                raw_response=raw_response,
+                turn_num=turn_num,
+                seen_codes=seen_codes,
+                current_discount=current_discount,
+                turn_start=turn_start,
+            )
+            if done:
+                break
 
-            # ── Step 2: Extract code from the response ────────────
-            extracted_code = self._extract_code(raw_response)
+        trajectory.total_elapsed = time.monotonic() - episode_start
 
-            # ── Step 3: Grade the code ────────────────────────────
-            exec_result = self.grader.grade(
-                extracted_code, problem["test_code"]
+        return trajectory
+
+    def run_episodes_batch(
+        self, problem: Dict[str, str], group_size: int
+    ) -> List[Trajectory]:
+        """
+        Run `group_size` rollouts for the same problem using batched Turn-1
+        generation when the LLM supports `generate_batch()`.
+
+        Turn 1 runs all `group_size` completions in a single batched call (the
+        heaviest part of GRPO rollouts). Only trajectories that fail Turn 1
+        continue sequentially for Turns 2..max_turns with their individual
+        compiler/test feedback.
+        """
+        if group_size <= 0:
+            return []
+        if group_size == 1 or not hasattr(self.llm, "generate_batch"):
+            return [self.run_episode(problem) for _ in range(group_size)]
+
+        base_messages = self._build_initial_messages(problem)
+        batch_start = time.monotonic()
+        turn1_responses = self.llm.generate_batch(
+            [list(base_messages) for _ in range(group_size)],
+            force_prefix="<think>\n",
+        )
+        turn1_gen_elapsed = time.monotonic() - batch_start
+
+        trajectories: List[Trajectory] = []
+        for g in range(group_size):
+            traj_start = time.monotonic()
+            trajectory = Trajectory(
+                problem_id=problem["id"],
+                problem_description=problem["description"],
+                test_code=problem["test_code"],
+            )
+            messages = list(base_messages)
+            seen_codes = set()
+            current_discount = 1.0
+
+            done, current_discount = self._process_turn(
+                trajectory=trajectory,
+                problem=problem,
+                messages=messages,
+                raw_response=turn1_responses[g],
+                turn_num=1,
+                seen_codes=seen_codes,
+                current_discount=current_discount,
+                turn_start=traj_start - (turn1_gen_elapsed / group_size),
             )
 
-            # ── Step 4: Compute reward ────────────────────────────
-            reward = self._compute_reward(
-                exec_result, turn_num, raw_response
+            if not done:
+                for turn_num in range(2, self.max_turns + 1):
+                    turn_start = time.monotonic()
+                    raw_response = self.llm.generate(messages, force_prefix="<think>\n")
+                    done, current_discount = self._process_turn(
+                        trajectory=trajectory,
+                        problem=problem,
+                        messages=messages,
+                        raw_response=raw_response,
+                        turn_num=turn_num,
+                        seen_codes=seen_codes,
+                        current_discount=current_discount,
+                        turn_start=turn_start,
+                    )
+                    if done:
+                        break
+
+            trajectory.total_elapsed = (
+                (turn1_gen_elapsed / group_size) + (time.monotonic() - traj_start)
             )
+            trajectories.append(trajectory)
 
-            turn_elapsed = time.monotonic() - turn_start
+        return trajectories
 
-            # ── Step 5: Record the turn ───────────────────────────
+    def _process_turn(
+        self,
+        trajectory: Trajectory,
+        problem: Dict[str, str],
+        messages: List[Dict[str, str]],
+        raw_response: str,
+        turn_num: int,
+        seen_codes: set,
+        current_discount: float,
+        turn_start: float,
+    ) -> tuple:
+        """
+        Grade a single generated response, append the Turn to `trajectory`,
+        update `messages` for retry if needed, and return `(done, next_discount)`.
+        """
+        extracted_code = self._extract_code(raw_response)
+
+        # --- Repetitive Loop Penalty ---
+        if extracted_code in seen_codes and extracted_code.strip() != "":
+            exec_result = ExecutionResult(
+                stdout="",
+                stderr="[RLVR PENALTY] You generated the exact same code as a previous turn.",
+                return_code=-1,
+                timed_out=False,
+                elapsed_seconds=0.0,
+                passed=False,
+                reward=-1.0,
+                formatted_feedback="[FAIL] Repetitive Loop: You generated the exact same code. You must try a different approach.",
+                error_type="Repetitive_Loop",
+                raw_code=extracted_code,
+                error_line=-1,
+                tests_passed=0,
+                total_tests=0,
+            )
+            reward = -1.0
+            turn_elapsed = max(0.0, time.monotonic() - turn_start)
+
             turn = Turn(
                 turn_number=turn_num,
-                prompt_messages=list(messages),  # snapshot
+                prompt_messages=list(messages),
                 raw_response=raw_response,
                 extracted_code=extracted_code,
                 execution_result=exec_result,
@@ -258,34 +367,66 @@ class MultiTurnMDP:
                 elapsed_seconds=turn_elapsed,
             )
             trajectory.turns.append(turn)
+            trajectory.solved = False
+            trajectory.final_reward = reward
+            return True, current_discount
 
-            # ── Step 6: Check terminal conditions ─────────────────
-            if exec_result.passed:
-                trajectory.solved = True
-                trajectory.final_reward = reward
-                break
+        seen_codes.add(extracted_code)
 
-            # If this is the last turn and it didn't pass, assign the partial process reward!
-            if turn_num == self.max_turns:
-                trajectory.final_reward = reward
-                break
+        # Extract Self-Verification Tests & Grade
+        extracted_sv_tests = self._extract_self_tests(raw_response)
+        exec_result = self.grader.grade(
+            extracted_code,
+            problem.get("test_code", ""),
+            extracted_sv_tests,
+            io_tests=problem.get("io_tests"),
+        )
 
-            # ── Step 7: Append feedback for next turn ─────────────
-            # This is the MDP state transition: the model's failed attempt
-            # and the grader's feedback become part of the new state.
-            messages.append({"role": "assistant", "content": raw_response})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": self._build_retry_prompt(
-                        exec_result, turn_num
-                    ),
-                }
-            )
+        # Compute reward
+        reward = self._compute_reward(
+            exec_result, turn_num, raw_response, current_discount
+        )
+        turn_elapsed = max(0.0, time.monotonic() - turn_start)
 
-        trajectory.total_elapsed = time.monotonic() - episode_start
+        turn = Turn(
+            turn_number=turn_num,
+            prompt_messages=list(messages),
+            raw_response=raw_response,
+            extracted_code=extracted_code,
+            execution_result=exec_result,
+            reward=reward,
+            elapsed_seconds=turn_elapsed,
+        )
+        trajectory.turns.append(turn)
 
-        return trajectory
+        # Terminal conditions
+        if exec_result.passed:
+            trajectory.solved = True
+            trajectory.final_reward = reward
+            return True, current_discount
+
+        if turn_num == self.max_turns:
+            trajectory.final_reward = reward
+            return True, current_discount
+
+        # Adaptive Error Discounting for the next turn
+        if exec_result.error_type == "Timeout":
+            next_discount = current_discount * 0.5
+        elif exec_result.error_type in ["Syntax_Error", "Indentation_Error", "Name_Error"]:
+            next_discount = current_discount * 0.8
+        elif exec_result.error_type == "Assertion_Failure":
+            next_discount = current_discount * 0.9
+        else:
+            next_discount = current_discount * 0.95
+
+        messages.append({"role": "assistant", "content": raw_response})
+        messages.append(
+            {
+                "role": "user",
+                "content": self._build_retry_prompt(exec_result, turn_num),
+            }
+        )
+        return False, next_discount
 
     # ────────────────────────────────────────────────────────────────
     # Internal: Prompt Construction
@@ -341,37 +482,65 @@ class MultiTurnMDP:
     # Internal: Code Extraction
     # ────────────────────────────────────────────────────────────────
 
+    def _extract_self_tests(self, response: str) -> str:
+        """Extracts self-verification assertions written inside the <think> block."""
+        import re
+        think_match = re.search(r'<think>(.*?)</think>', response, re.DOTALL | re.IGNORECASE)
+        if not think_match:
+            return ""
+        
+        think_content = think_match.group(1)
+        blocks = re.findall(r'```python(.*?)```', think_content, re.DOTALL | re.IGNORECASE)
+        
+        sv_code = []
+        for b in blocks:
+            if 'assert ' in b:
+                sv_code.append(b.strip())
+        return "\n".join(sv_code)
+
     def _extract_code(self, response: str) -> str:
         """
-        Extract Python code from the model's response.
+        Extract Python solution code from the model's response.
+
+        Strips <think>...</think> first so self-verification assertion blocks
+        inside <think> are never mistaken for the final solution.
 
         Extraction priority:
-          1. ```python ... ``` blocks (strongest signal)
-          2. ``` ... ``` generic code blocks
-          3. Raw text with <think> tags stripped (fallback)
+          1. Closed ```python ... ``` blocks after </think>
+          2. Unclosed trailing ```python block (in case of max_new_tokens cutoff)
+          3. Generic ``` ... ``` blocks after </think>
+          4. Raw text with <think> tags stripped (fallback)
         """
-        # Priority 1: Explicit Python code blocks
+        # Strip completed <think>...</think> blocks before looking for solution code
+        stripped = re.sub(r"<think>.*?</think>", "", response, flags=re.DOTALL | re.IGNORECASE).strip()
+        search_text = stripped if stripped else response
+
+        # Priority 1: Explicit closed Python code blocks
         pattern = r"```python\s*\n(.*?)```"
-        matches = re.findall(pattern, response, re.DOTALL | re.IGNORECASE)
+        matches = re.findall(pattern, search_text, re.DOTALL | re.IGNORECASE)
         if matches:
             return matches[-1].strip()
 
-        # Priority 2: Generic code blocks
+        # Priority 2: Unclosed trailing ```python block (e.g. token limit cutoff)
+        unclosed = re.search(r"```python\s*\n(.*)", search_text, re.DOTALL | re.IGNORECASE)
+        if unclosed:
+            return unclosed.group(1).strip()
+
+        # Priority 3: Generic closed code blocks
         pattern = r"```\s*\n(.*?)```"
-        matches = re.findall(pattern, response, re.DOTALL)
+        matches = re.findall(pattern, search_text, re.DOTALL)
         if matches:
             return matches[-1].strip()
 
-        # Priority 3: Strip think tags, use raw text
-        think_stripped = re.sub(r'<think>.*?</think>', '', response, flags=re.DOTALL)
-        return think_stripped.strip()
+        # Priority 4: Raw text with <think> stripped
+        return stripped
 
     # ────────────────────────────────────────────────────────────────
     # Internal: Reward Computation
     # ────────────────────────────────────────────────────────────────
 
     def _compute_reward(
-        self, exec_result: "ExecutionResult", turn: int, raw_response: str
+        self, exec_result: "ExecutionResult", turn: int, raw_response: str, current_discount: float = None
     ) -> float:
         """
         Compute the reward for this turn using the configured strategy.
@@ -383,4 +552,5 @@ class MultiTurnMDP:
             turn=turn,
             response=raw_response,
             config=self.reward_config,
+            current_discount=current_discount,
         )

@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "RLVR: Reinforcement Learning with Verifiable Rewards"
+message: "If you use this framework, sandbox grader, or QLoRA adapters in your research or engineering work, please cite it as below."
+type: software
+authors:
+  - alias: yuviiitm26
+    name: Yuvraj Gosain
+repository-code: "https://github.com/yuviiitm26/rlvr-project"
+url: "https://huggingface.co/yuviiitm/qwen2.5-coder-7b-rlvr-grpo-lora"
+license: Apache-2.0
+version: 0.3.0
+keywords:
+  - reinforcement-learning
+  - rlvr
+  - grpo
+  - code-generation
+  - self-correction
+  - llm-post-training
+  - sandbox

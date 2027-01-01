@@ -1,0 +1,89 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rlvr-framework"
+version = "0.3.0"
+description = "Multi-Turn RLVR (GRPO) post-training framework for coding LLMs with POSIX sandboxing and 8-tier verifiable rewards."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Yuvraj Gosain" },
+]
+keywords = ["rlvr", "grpo", "reinforcement-learning", "llm", "post-training", "qlora", "code-generation"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24.0",
+    "matplotlib>=3.7.0",
+    "datasets>=2.19.0",
+    "pyyaml>=6.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.1.0",
+    "transformers>=4.45.0",
+    "accelerate>=0.34.0",
+    "peft>=0.12.0",
+    "trl>=0.11.0",
+    "bitsandbytes>=0.43.0",
+    "unsloth>=2024.9",
+]
+tracking = [
+    "wandb>=0.17.0",
+    "tensorboard>=2.16.0",
+]
+demo = [
+    "gradio>=4.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+rlvr-train = "train_rlvr:main"
+rlvr-eval = "eval_rlvr:main"
+rlvr-export = "export_model:main"
+rlvr-compare = "compare_evals:main"
+rlvr-demo = "demo_app:main"
+
+[project.urls]
+Homepage = "https://github.com/yuviiitm26/rlvr-project"
+Repository = "https://github.com/yuviiitm26/rlvr-project"
+"Model Weights" = "https://huggingface.co/yuviiitm/qwen2.5-coder-7b-rlvr-grpo-lora"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = [
+    "compare_evals",
+    "config_loader",
+    "data_loader",
+    "demo_app",
+    "eval_rlvr",
+    "export_model",
+    "grpo_trainer",
+    "hf_llm",
+    "mdp",
+    "rewards",
+    "sandbox_grader",
+    "telemetry",
+    "train_rlvr",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v"

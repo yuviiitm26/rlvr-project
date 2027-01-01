@@ -35,7 +35,7 @@ import time
 import uuid
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 # POSIX-only imports (Linux/macOS)
 try:
@@ -78,6 +78,12 @@ class ExecutionResult:
     error_type: str = "None"
     raw_code: str = ""
     error_line: int = -1
+    tests_passed: int = 0
+    total_tests: int = 0
+    sv_passed: int = 0
+    sv_total: int = 0
+    coverage_hit: int = 0
+    coverage_total: int = 0
     total_lines: int = 0
 
     def to_dict(self) -> dict:
@@ -136,7 +142,7 @@ class PythonJailGrader:
         workspace: str = "/tmp/ai_workspace",
         user: str = "sandboxuser",
         timeout: float = 5.0,
-        max_memory_mb: int = 512,
+        max_memory_mb: int = 1024,
         max_cpu_seconds: int = 6,
         max_file_size_mb: int = 5,
         max_output_bytes: int = 10_000,
@@ -228,14 +234,21 @@ class PythonJailGrader:
     # Public API (compatible with SubprocessGrader)
     # ────────────────────────────────────────────────────────────────
 
-    def grade(self, code: str, test_code: str) -> ExecutionResult:
+    def grade(
+        self,
+        code: str,
+        test_code: str = "",
+        sv_test_code: str = "",
+        io_tests: Optional[List[dict]] = None,
+    ) -> ExecutionResult:
         """
-        Execute `code` + `test_code` in the sandbox and return structured result.
+        Execute `code` + `test_code` (or `io_tests` for stdin/stdout competitive
+        programming benchmarks like APPS/LiveCodeBench) in the sandbox.
+        """
+        if io_tests:
+            return self.grade_stdio(code, io_tests)
 
-        This is the main interface consumed by the MDP loop.
-        API-compatible with SubprocessGrader.grade().
-        """
-        full_script = self._build_script(code, test_code)
+        full_script = self._build_script(code, test_code, sv_test_code)
         script_path = self._write_temp_script(full_script)
 
         try:
@@ -249,18 +262,233 @@ class PythonJailGrader:
 
         return result
 
+    def grade_stdio(self, code: str, io_tests: List[dict]) -> ExecutionResult:
+        """
+        Grade a stdin/stdout Python program against a list of
+        `{"input": str, "output": str}` test cases (APPS / LiveCodeBench style).
+        """
+        script = "# -*- coding: utf-8 -*-\n" + code.strip() + "\n"
+        script_path = self._write_temp_script(script)
+
+        cmd = [sys.executable, "-u", str(script_path)]
+        env = {
+            "PATH": "/usr/bin:/usr/local/bin",
+            "HOME": str(self.workspace),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONHASHSEED": "0",
+        }
+        if not self.use_sandbox:
+            env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
+            for win_var in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+                if win_var in os.environ:
+                    env[win_var] = os.environ[win_var]
+
+        preexec = self._make_preexec_fn() if self.use_sandbox else None
+
+        tests_passed = 0
+        total_tests = len(io_tests)
+        total_elapsed = 0.0
+        first_err_type = "None"
+        first_feedback = ""
+        first_stderr = ""
+        timed_out_any = False
+
+        def _norm(s: str) -> str:
+            return "\n".join(ln.rstrip() for ln in s.strip().splitlines())
+
+        try:
+            for idx, tc in enumerate(io_tests, start=1):
+                stdin_data = str(tc.get("input", ""))
+                expected = _norm(str(tc.get("output", "")))
+                start = time.monotonic()
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        input=stdin_data,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.timeout,
+                        cwd=str(self.workspace),
+                        env=env,
+                        preexec_fn=preexec,
+                    )
+                    total_elapsed += time.monotonic() - start
+                except subprocess.TimeoutExpired:
+                    total_elapsed += self.timeout
+                    timed_out_any = True
+                    if first_err_type == "None":
+                        first_err_type = "Timeout"
+                        first_feedback = (
+                            f"[FAIL] Timeout on IO test #{idx} (exceeded {self.timeout}s). "
+                            f"Input preview: {stdin_data[:120]!r}"
+                        )
+                    continue
+
+                if proc.returncode != 0:
+                    stderr_trunc = proc.stderr[:self.max_output_bytes]
+                    if first_err_type == "None":
+                        first_stderr = stderr_trunc
+                        if "SyntaxError" in stderr_trunc:
+                            first_err_type = "Syntax_Error"
+                        elif "IndentationError" in stderr_trunc:
+                            first_err_type = "Indentation_Error"
+                        elif "NameError" in stderr_trunc:
+                            first_err_type = "Name_Error"
+                        elif "TypeError" in stderr_trunc:
+                            first_err_type = "Type_Error"
+                        else:
+                            first_err_type = "Runtime_Error"
+                        first_feedback = (
+                            f"[FAIL] {first_err_type} on IO test #{idx}:\n"
+                            f"{stderr_trunc.strip()}"
+                        )
+                    continue
+
+                actual = _norm(proc.stdout[:self.max_output_bytes])
+                if actual == expected:
+                    tests_passed += 1
+                elif first_err_type == "None":
+                    first_err_type = "Assertion_Failure"
+                    first_feedback = (
+                        f"[FAIL] Wrong Output on IO test #{idx}:\n"
+                        f"  Input:    {stdin_data[:160]!r}\n"
+                        f"  Expected: {expected[:160]!r}\n"
+                        f"  Got:      {actual[:160]!r}"
+                    )
+        finally:
+            try:
+                script_path.unlink()
+            except OSError:
+                pass
+
+        passed = (tests_passed == total_tests) and (total_tests > 0)
+        feedback = (
+            f"[PASS] All {total_tests} IO tests passed in {total_elapsed:.3f}s."
+            if passed
+            else (first_feedback or f"[FAIL] Passed {tests_passed}/{total_tests} IO tests.")
+        )
+
+        return ExecutionResult(
+            stdout="",
+            stderr=first_stderr,
+            return_code=0 if passed else 1,
+            timed_out=timed_out_any,
+            elapsed_seconds=round(total_elapsed, 4),
+            passed=passed,
+            reward=1.0 if passed else 0.0,
+            formatted_feedback=feedback,
+            error_type="None" if passed else first_err_type,
+            raw_code=code,
+            error_line=-1,
+            tests_passed=tests_passed,
+            total_tests=total_tests,
+            coverage_hit=0,
+            coverage_total=0,
+        )
+
     # ────────────────────────────────────────────────────────────────
     # Internal: Script Construction
     # ────────────────────────────────────────────────────────────────
 
-    def _build_script(self, code: str, test_code: str) -> str:
-        """Combine solution code and test assertions into a single executable."""
+    def _build_script(self, code: str, test_code: str, sv_test_code: str = "") -> str:
+        """Combine solution code and test assertions into a single executable, wrapped for partial credit."""
+
+        def wrap_tests(tests_str, passed_var, total_var, record_err=False):
+            raw_lines = [ln for ln in tests_str.strip().split("\n") if ln.strip() and not ln.strip().startswith("#")]
+            if not raw_lines:
+                return ""
+
+            # Multi-line test blocks (e.g. HumanEval's `def check(candidate): ...`)
+            # must be executed as a single block rather than splitting per line.
+            is_multiline_block = any(
+                ln.startswith((" ", "\t")) or ln.lstrip().startswith(("def ", "class ", "for ", "while ", "if ", "with "))
+                for ln in raw_lines
+            )
+            if is_multiline_block:
+                indented = "\n".join("    " + ln for ln in tests_str.strip().split("\n"))
+                wrapped = ["try:", indented, f"    {passed_var} += 1", "except AssertionError as _e:"]
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append("        _rlvr_first_err = 'AssertionError in test suite: ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append("except Exception as _e:")
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append("        _rlvr_first_err = type(_e).__name__ + ' in test suite: ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append(f"{total_var} += 1")
+                return "\n".join(wrapped)
+
+            wrapped = []
+            for line in raw_lines:
+                stripped = line.strip()
+                escaped = repr(stripped)
+                wrapped.append("try:")
+                wrapped.append(f"    {stripped}")
+                wrapped.append(f"    {passed_var} += 1")
+                wrapped.append("except AssertionError as _e:")
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append(f"        _rlvr_first_err = 'AssertionError on test ' + {escaped} + ': ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append("except Exception as _e:")
+                if record_err:
+                    wrapped.append("    if _rlvr_first_err is None:")
+                    wrapped.append(f"        _rlvr_first_err = type(_e).__name__ + ' on test ' + {escaped} + ': ' + str(_e) + '\\n' + _rlvr_tb.format_exc()")
+                else:
+                    wrapped.append("    pass")
+                wrapped.append(f"{total_var} += 1")
+            return "\n".join(wrapped)
+
+        header_lines = [
+            "# -*- coding: utf-8 -*-",
+            "import sys, traceback as _rlvr_tb",
+            "_rlvr_exec = set()",
+            "def _rlvr_trace(frame, event, arg):",
+            "    if event == 'line' and frame.f_code.co_filename == __file__:",
+            "        _rlvr_exec.add(frame.f_lineno)",
+            "    return _rlvr_trace",
+            "sys.settrace(_rlvr_trace)",
+            "# === AI-GENERATED SOLUTION ===",
+        ]
+        self._header_line_count = len(header_lines)
+        start_line = len(header_lines) + 1
+        ai_lines = code.strip().split("\n")
+        end_line = start_line + len(ai_lines) - 1
+
+        wrapped_lines = [
+            "_rlvr_passed = 0",
+            "_rlvr_total = 0",
+            "_sv_passed = 0",
+            "_sv_total = 0",
+            "_rlvr_first_err = None",
+        ]
+
+        if sv_test_code:
+            wrapped_lines.append(wrap_tests(sv_test_code, "_sv_passed", "_sv_total", record_err=False))
+
+        if test_code:
+            wrapped_lines.append(wrap_tests(test_code, "_rlvr_passed", "_rlvr_total", record_err=True))
+
+        wrapped_lines.append("sys.settrace(None)")
+        wrapped_lines.append(f"__cov_hit = len([l for l in _rlvr_exec if {start_line} <= l <= {end_line}])")
+        wrapped_lines.append('print(f"__RLVR_SCORE__:{_rlvr_passed}/{_rlvr_total}:{_sv_passed}/{_sv_total}")')
+        wrapped_lines.append('print(f"__RLVR_COV__:{__cov_hit}")')
+        wrapped_lines.append("if _rlvr_passed < _rlvr_total:")
+        wrapped_lines.append("    if _rlvr_first_err:")
+        wrapped_lines.append("        sys.stderr.write(_rlvr_first_err)")
+        wrapped_lines.append("    sys.exit(1)")
+        wrapped_test_code = "\n".join(wrapped_lines)
+
         return (
-            "# -*- coding: utf-8 -*-\n"
-            "# === AI-GENERATED SOLUTION ===\n"
-            f"{code.strip()}\n\n"
-            "# === TEST ASSERTIONS ===\n"
-            f"{test_code.strip()}\n"
+            "\n".join(header_lines) + "\n" +
+            f"{code.strip()}\n\n" +
+            "# === TEST ASSERTIONS ===\n" +
+            f"{wrapped_test_code}\n"
         )
 
     def _write_temp_script(self, script: str) -> Path:
@@ -321,8 +549,46 @@ class PythonJailGrader:
             stderr = ""
             return_code = -1
 
-        # Determine pass/fail
-        passed = (return_code == 0) and (not timed_out)
+        # Determine pass/fail based on our wrapped output
+        tests_passed = 0
+        total_tests = 0
+        
+        # Parse the __RLVR_SCORE__ from stdout
+        sv_passed, sv_total = 0, 0
+        score_match = re.search(r"__RLVR_SCORE__:(\d+)/(\d+):(\d+)/(\d+)", stdout)
+        if score_match:
+            tests_passed = int(score_match.group(1))
+            total_tests = int(score_match.group(2))
+            sv_passed = int(score_match.group(3))
+            sv_total = int(score_match.group(4))
+            
+            # Remove the score from stdout so it doesn't leak into model feedback
+            stdout = re.sub(r"__RLVR_SCORE__:\d+/\d+:\d+/\d+\n?", "", stdout)
+            
+        coverage_hit = 0
+        cov_match = re.search(r"__RLVR_COV__:(\d+)", stdout)
+        if cov_match:
+            coverage_hit = int(cov_match.group(1))
+            stdout = re.sub(r"__RLVR_COV__:\d+\n?", "", stdout)
+            
+        import ast
+        try:
+            tree = ast.parse(raw_code)
+            exec_lines = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.stmt):
+                    # Exclude standalone string docstrings from executable coverage lines
+                    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        continue
+                    exec_lines.add(node.lineno)
+            coverage_total = len(exec_lines)
+        except Exception:
+            coverage_total = 0
+            
+        passed = (return_code == 0) and (not timed_out) and (tests_passed == total_tests) and (total_tests > 0)
+        
+        # We will compute the new dense reward later in rewards.py, 
+        # but for compatibility we can leave a float here.
         reward = 1.0 if passed else 0.0
         error_type = self._classify_error(return_code, stderr, timed_out)
 
@@ -348,11 +614,7 @@ class PythonJailGrader:
                 # If there are multiple, the deepest one in the user's code is usually the best indicator of failure line.
                 # However, if it's an AssertionError in the tests, it will be the test line.
                 # For safety, we take the *first* match that is within the raw_code boundary, or just the last match overall.
-                # The header is 2 lines:
-                # 1: # -*- coding: utf-8 -*-
-                # 2: # === AI-GENERATED SOLUTION ===
-                # 3: def ...
-                header_offset = 2
+                header_offset = getattr(self, "_header_line_count", 9)
                 for m in reversed(matches):
                     lineno = int(m) - header_offset
                     if 1 <= lineno <= total_lines:
@@ -376,6 +638,12 @@ class PythonJailGrader:
             raw_code=raw_code,
             error_line=error_line,
             total_lines=total_lines,
+            tests_passed=tests_passed,
+            total_tests=total_tests,
+            sv_passed=sv_passed,
+            sv_total=sv_total,
+            coverage_hit=coverage_hit,
+            coverage_total=coverage_total,
         )
 
     # ────────────────────────────────────────────────────────────────
@@ -400,10 +668,12 @@ class PythonJailGrader:
             return "Timeout"
         if "MemoryError" in stderr:
             return "OOM_Exception"
-        if "MemoryError" in stderr or return_code == -9:
+        if return_code == -9:
             return "OOM_Killed"
         if "AssertionError" in stderr:
             return "Assertion_Failure"
+        if "IndentationError" in stderr:
+            return "Indentation_Error"
         if "SyntaxError" in stderr:
             return "Syntax_Error"
         if "NameError" in stderr:
