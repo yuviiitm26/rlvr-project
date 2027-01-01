@@ -4,11 +4,12 @@ An end-to-end post-training framework for teaching coding LLMs to reason, write 
 
 **Core Principle:** The Python interpreter and unit tests are the reward function — zero human labeling, zero learned reward-model hacks.
 
-> **Branch Guide:** `main` preserves the minimal security-hardened Phase 6 baseline. The `iterations` branch contains the full 8-tier dense reward engine, `sys.settrace` execution coverage, AST cyclomatic complexity scoring, leak-free AST function signatures, 3-phase curriculum learning, BF16 / Colab Pro L4 & A100 support, 4-prompt gradient accumulation, and `Qwen2.5-Coder-7B` results.
+> **Release `v0.3.0`:** Includes the 8-tier verifiable reward engine, `sys.settrace` execution coverage, AST cyclomatic complexity scoring, leak-free AST function signatures, 3-phase curriculum learning, YAML experiment presets, pluggable benchmarks (MBPP, HumanEval, APPS `stdio`, custom JSONL), batched Turn-1 rollouts, structured telemetry, CLI suite (`rlvr-train`, `rlvr-eval`, `rlvr-export`, `rlvr-compare`, `rlvr-demo`), and `Qwen2.5-Coder-7B` L4 results.
 
-[![CI](https://github.com/yuviiitm26/rlvr-project/actions/workflows/ci.yml/badge.svg?branch=iterations)](https://github.com/yuviiitm26/rlvr-project/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
+[![Tests: 24 Passing](https://img.shields.io/badge/Tests-24%20Passing-brightgreen.svg)](tests/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yuviiitm26/rlvr-project/blob/iterations/colab_deploy/rlvr_colab_pro.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yuviiitm26/rlvr-project/blob/main/colab_deploy/rlvr_colab_pro.ipynb)
 [![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwen2.5--coder--7b--rlvr--grpo--lora-yellow)](https://huggingface.co/yuviiitm/qwen2.5-coder-7b-rlvr-grpo-lora)
 
 ---
@@ -21,7 +22,7 @@ An end-to-end post-training framework for teaching coding LLMs to reason, write 
 
 ---
 
-## Key Features (`iterations` branch)
+## Key Features
 
 * **Custom Multi-Turn GRPO Trainer ([`src/train_rlvr.py`](src/train_rlvr.py), [`src/grpo_trainer.py`](src/grpo_trainer.py))**:
   * On-policy PPO clipped surrogate (`pi_old = stop_grad(pi_theta)`) + unbiased non-negative **Schulman k3 KL** estimator against frozen $\pi_{\text{ref}}$ (`model.disable_adapter()`, `beta_kl=0.04`).
@@ -88,7 +89,7 @@ Trained for **200 steps** (**45 GRPO optimizer updates**, `group_size=4`, `grad_
 ```text
 rlvr-project/
 ├── configs/                 # Ready-to-run YAML experiment presets (L4, A100, T4)
-├── src/
+├── src/                     # Core RLVR library & CLI entry points (13 modules)
 │   ├── train_rlvr.py        # Multi-turn GRPO loop, YAML config, BF16/FP16, grad accum & telemetry
 │   ├── grpo_trainer.py      # Optimizer, GradScaler, LR scheduler & KL controller
 │   ├── eval_rlvr.py         # Pluggable benchmark eval (MBPP, HumanEval, APPS, JSONL)
@@ -96,30 +97,26 @@ rlvr-project/
 │   ├── compare_evals.py     # Paired eval comparator (McNemar's chi2, diffs, Markdown & PNG)
 │   ├── demo_app.py          # Interactive Gradio multi-turn playground & telemetry inspector
 │   ├── mdp.py               # Multi-turn MDP orchestrator, batched Turn-1 rollouts & <think>-safe extractor
-│   ├── sandbox_grader.py    # POSIX sandbox + real tracebacks + sys.settrace coverage
+│   ├── sandbox_grader.py    # POSIX sandbox + stdio grading + real tracebacks + sys.settrace coverage
 │   ├── rewards.py           # Configurable 8-tier scorecard, HeuristicPRM, noise-aware DAPO, damped GRPO
-│   ├── data_loader.py       # MBPP/HumanEval/JSONL loaders, AST signatures & CurriculumScheduler
+│   ├── data_loader.py       # MBPP/HumanEval/APPS/JSONL loaders, AST signatures & CurriculumScheduler
 │   ├── config_loader.py     # YAML config parser with CLI override precedence
 │   ├── telemetry.py         # Structured metrics.jsonl + optional W&B / TensorBoard logger
-│   ├── problems.py          # Local problem bank (fallback/testing)
 │   ├── hf_llm.py            # Single & left-padded batched generation wrapper
-│   ├── fused_rmsnorm.py     # Triton fused RMSNorm kernel patch
-│   ├── verify_kernel.py     # Triton RMSNorm verification script
-│   ├── radix_cache.py       # Radix cache utility
-│   ├── patch_unsloth.py     # Optional autograd patch for custom Triton RMSNorm
-│   ├── setup_sandbox.sh     # Linux sandboxuser & /tmp/ai_workspace initialization
-│   └── test_sandbox.py      # Sandbox security validation suite
-├── tests/                   # Automated pytest suite (CPU, runs in GitHub Actions CI)
-├── .github/                 # CI workflow + Issue/PR templates
+│   └── setup_sandbox.sh     # Linux sandboxuser & /tmp/ai_workspace initialization
+├── tests/                   # 24 CPU unit tests (sandbox, rewards, MDP, masking, benchmarks, CLIs)
+├── experiments/             # Optional R&D prototypes (Triton RMSNorm, radix cache, manual sandbox test)
 ├── colab_deploy/
 │   └── rlvr_colab_pro.ipynb # 1-click Colab Pro A100/L4 notebook with Drive checkpointing
-├── kaggle_deploy/           # Notebooks & API deployment scripts for Kaggle T4
-├── eval_deploy/             # Evaluation notebook & Phase 6/8 results report
+├── kaggle_deploy/           # Kaggle T4 training & evaluation notebooks
+├── eval_deploy/             # Phase 6/8 evaluation results report
 ├── tools/
 │   └── plot_metrics.py      # Training telemetry plotter
-├── docs/                    # Architecture diagrams, evaluation charts & animation scripts
-├── pyproject.toml           # Installable package & CLI entry points (rlvr-train, rlvr-eval)
+├── docs/                    # Architecture diagrams, GRPO explainer & evaluation charts
+├── pyproject.toml           # Installable package & 5 CLI entry points (v0.3.0)
 ├── requirements.txt         # Python dependencies
+├── CHANGELOG.md             # Release history
+├── CITATION.cff             # Academic citation metadata
 ├── LICENSE                  # Apache 2.0
 ├── CONTRIBUTING.md          # Contribution & dev test guide
 ├── .env.example             # Environment variable template (no secrets committed)
@@ -131,11 +128,11 @@ rlvr-project/
 ## Quick Start
 
 ### Option 1 — 1-Click Google Colab Pro (L4 / A100, Recommended)
-Open [`colab_deploy/rlvr_colab_pro.ipynb`](https://colab.research.google.com/github/yuviiitm26/rlvr-project/blob/iterations/colab_deploy/rlvr_colab_pro.ipynb), select **Runtime → Change runtime type → A100 or L4 GPU**, and run Cells **1 → 8**. Checkpoints, JSON evals, and charts persist automatically to Google Drive.
+Open [`colab_deploy/rlvr_colab_pro.ipynb`](https://colab.research.google.com/github/yuviiitm26/rlvr-project/blob/main/colab_deploy/rlvr_colab_pro.ipynb), select **Runtime → Change runtime type → A100 or L4 GPU**, and run Cells **1 → 8**. Checkpoints, JSON evals, and charts persist automatically to Google Drive.
 
 ### Option 2 — Install & Run Locally (Linux + GPU)
 ```bash
-git clone -b iterations https://github.com/yuviiitm26/rlvr-project.git
+git clone https://github.com/yuviiitm26/rlvr-project.git
 cd rlvr-project
 pip install -e ".[train,dev]"
 pytest  # Run CPU unit test suite (sandbox, rewards, MDP, masking, curriculum)

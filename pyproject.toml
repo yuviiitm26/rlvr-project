@@ -74,18 +74,13 @@ py-modules = [
     "demo_app",
     "eval_rlvr",
     "export_model",
-    "fused_rmsnorm",
     "grpo_trainer",
     "hf_llm",
     "mdp",
-    "patch_unsloth",
-    "problems",
-    "radix_cache",
     "rewards",
     "sandbox_grader",
     "telemetry",
     "train_rlvr",
-    "verify_kernel",
 ]
 
 [tool.pytest.ini_options]

@@ -202,6 +202,9 @@ def main():
     args = parse_args()
 
     if args.use_custom_rmsnorm:
+        exp_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "experiments"))
+        if exp_dir not in sys.path:
+            sys.path.insert(0, exp_dir)
         from patch_unsloth import apply_unsloth_patch
         apply_unsloth_patch()
 
